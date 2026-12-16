@@ -1,0 +1,842 @@
+# Shelly Plug M Gen3 (S3PL-30110EU), ESPHome image.
+# Relay (last state restored), button (press, hold 3 s restart, hold 8 s Wi-Fi setup access point), LED (load colour,
+# night mode, network status), BL0942 meter, NTC temperature, SSH console, web page, Prometheus metrics,
+# cut-offs (power, current, voltage, temperature) with Gotify alerts and optional voltage auto recovery,
+# one daily schedule, energy totals (lifetime, daily, monthly), runtime and switching counters, safe-mode boot.
+# Not included, because ESPHome cannot provide them: Shelly app and cloud, on-device graphs, Matter.
+# No Wi-Fi credentials in this image: it starts the fallback access point and the captive portal if the stored network is lost.
+
+# Change these two before the first build.
+substitutions:
+  # IANA time zone for the daily schedule, night mode and the daily/monthly energy totals.
+  timezone: "UTC"
+  # Login name for the SSH console.
+  ssh_user: "admin"
+
+esphome:
+  name: plugmg3
+  friendly_name: "Shelly Plug M Gen3"
+  # Restore the relay state from before the power loss, before Wi-Fi starts.
+  on_boot:
+    - priority: 800
+      then:
+        - lambda: |-
+            if (id(relay_last)) {
+              id(relay).turn_on();
+            } else {
+              id(relay).turn_off();
+            }
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+esp32:
+  variant: ESP32C3
+  board: esp32-c3-devkitm-1
+  flash_size: 8MB
+  partitions: PlugMG3-stock-2.2.0.csv
+  framework:
+    type: esp-idf
+    components:
+      - david-cermak/libssh^0.12.2
+    sdkconfig_options:
+      CONFIG_PARTITION_TABLE_OFFSET: "0x10000"
+      # libssh: mbedTLS curves, SHA-512, RSA (ESP-IDF 6), PEM keys and pthread locking
+      CONFIG_MBEDTLS_ECP_C: "y"
+      CONFIG_MBEDTLS_ECDH_C: "y"
+      CONFIG_MBEDTLS_ECDSA_C: "y"
+      CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED: "y"
+      CONFIG_MBEDTLS_ECP_DP_SECP384R1_ENABLED: "y"
+      CONFIG_MBEDTLS_ECP_DP_SECP521R1_ENABLED: "y"
+      CONFIG_MBEDTLS_ECP_DP_CURVE25519_ENABLED: "y"
+      CONFIG_MBEDTLS_ECP_NIST_OPTIM: "y"
+      CONFIG_MBEDTLS_SHA512_C: "y"
+      CONFIG_MBEDTLS_RSA_C: "y"
+      CONFIG_MBEDTLS_PEM_PARSE_C: "y"
+      CONFIG_MBEDTLS_THREADING_C: "y"
+      CONFIG_MBEDTLS_THREADING_ALT: "n"
+      CONFIG_MBEDTLS_THREADING_PTHREAD: "y"
+      # libssh calls access() and mkdir(), which ESP-IDF only provides with directory support
+      CONFIG_VFS_SUPPORT_DIR: "y"
+      # vTaskList() for the "tasks" console command
+      CONFIG_FREERTOS_USE_TRACE_FACILITY: "y"
+      CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS: "y"
+    advanced:
+      enable_ota_rollback: false
+
+logger:
+  hardware_uart: UART0  # the default USB port uses GPIOs that some Shellys need
+
+api:
+  # No API client connects (no Home Assistant): the default reboot_timeout of 15 min restarted the plug every 15 min.
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    allow_partition_access: true
+
+web_server:
+  version: 3
+  local: true
+
+prometheus:
+
+wifi:
+  ap:
+    ssid: "PlugMG3-fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+# After repeated failed boots the plug starts in safe mode, where Wi-Fi, API and OTA still run.
+safe_mode:
+
+http_request:
+  id: http
+  verify_ssl: false
+  timeout: 10s
+
+script:
+  - id: send_alert
+    mode: queued
+    parameters:
+      title: string
+      message: string
+    then:
+      - http_request.post:
+          url: !secret gotify_url
+          request_headers:
+            Content-Type: application/json
+          body: !lambda |-
+            return json::build_json([&](JsonObject root) {
+              root["title"] = title;
+              root["message"] = message;
+              root["priority"] = 8;
+            });
+
+time:
+  - platform: sntp
+    id: ntp_time
+    timezone: ${timezone}
+    on_time_sync:
+      - logger.log:
+          level: INFO
+          format: "time synced: %02d:%02d local"
+          args: [ 'id(ntp_time).now().hour', 'id(ntp_time).now().minute' ]
+
+globals:
+  - id: energy_saved
+    type: float
+    restore_value: yes
+    initial_value: '0'
+  - id: energy_base
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: energy_base_set
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: energy_month_start
+    type: float
+    restore_value: yes
+    initial_value: '0'
+  - id: relay_last
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: vfault_active
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: vfault_prev
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: vfault_clear_count
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: power_alert_latched
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: runtime_saved
+    type: float
+    restore_value: yes
+    initial_value: '0'
+  - id: runtime_base
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: runtime_base_set
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: switch_cycles
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: meter_last_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # year * 12 + month the monthly total belongs to (0 = not recorded yet)
+  - id: energy_month_key
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  # Last schedule event acted on: minute since 1970 * 2 + 0 on / 1 off (0 = none)
+  - id: sched_last_event
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  # Schedule settings the last event belongs to: on minute * 1440 + off minute (-1 = schedule off)
+  - id: sched_cfg
+    type: int
+    restore_value: yes
+    initial_value: '-1'
+  - id: led_status_shown
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+switch:
+  - platform: gpio
+    id: relay
+    name: "Relay"
+    pin: GPIO0
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - if:
+          condition:
+            lambda: |-
+              return id(overload).state || id(overheating).state || id(overvoltage).state ||
+                     id(undervoltage).state || id(meter_fault).state;
+          then:
+            - switch.turn_off: relay
+            - logger.log:
+                level: WARN
+                format: "relay on refused: a cut-off is still active"
+          else:
+            - lambda: |-
+                if (!id(relay_last)) id(switch_cycles) = id(switch_cycles) + 1;
+                id(relay_last) = true;
+            - light.turn_on:
+                id: led
+                brightness: 50%
+                red: 100%
+                green: 100%
+                blue: 100%
+    on_turn_off:
+      - lambda: id(relay_last) = false;
+      - light.turn_off: led
+  # Daily on/off schedule. Off until switched on from the web page; times are local (substitution timezone).
+  - platform: template
+    name: "Schedule"
+    id: schedule_enabled
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  # After an over- or undervoltage cut-off the relay comes back on by itself once the voltage has been in range
+  # for 30 s. Off by default, like the stock option.
+  - platform: template
+    name: "Voltage auto recovery"
+    id: voltage_auto_recovery
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  # Night mode: the LED stays off between the two hours. Off by default.
+  - platform: template
+    name: "Night mode"
+    id: night_mode
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+binary_sensor:
+  - platform: gpio
+    id: button_input
+    name: "Button"
+    # Idle reads high with the internal pull-up: invert so that pressed is true.
+    pin:
+      number: GPIO7
+      inverted: true
+    on_click:
+      - min_length: 50ms
+        max_length: 500ms
+        then:
+          - switch.toggle: relay
+      - min_length: 3s
+        max_length: 6s
+        then:
+          - button.press: restart_button
+      - min_length: 8s
+        max_length: 20s
+        then:
+          # Points the station at a network that does not exist for 5 min, without saving it: the fallback access
+          # point and its portal start after ap_timeout (90 s); afterwards the saved network is used again.
+          - wifi.configure:
+              ssid: "plugmg3-setup-none"
+              password: !secret ap_password
+              save: false
+              timeout: 300s
+  # Cut-offs: the relay goes off when a limit stays exceeded for 2 s. While the fault lasts the relay cannot be
+  # switched on; once it has cleared the relay stays off until it is switched on again (stock behaviour without
+  # auto recovery). Power and current limits: Shelly's rating for this model (13 A / 3000 W).
+  # Temperature limit: Shelly's thermal protection (95 C). Voltage limits: chosen defaults, Shelly publishes none.
+  - platform: template
+    name: "Overload"
+    id: overload
+    device_class: problem
+    lambda: |-
+      return id(power).state > id(power_limit).state || id(current).state > id(current_limit).state;
+    filters:
+      - delayed_on: 2s
+    on_press:
+      - lambda: id(vfault_active) = false;
+      - switch.turn_off: relay
+      - logger.log:
+          level: WARN
+          format: "overload: relay off (power %.1f W, limit %.0f W; current %.3f A, limit %.1f A)"
+          args: [ 'id(power).state', 'id(power_limit).state', 'id(current).state', 'id(current_limit).state' ]
+      - script.execute:
+          id: send_alert
+          title: "Shelly Plug M Gen3: overload"
+          message: !lambda |-
+            char buf[160];
+            snprintf(buf, sizeof(buf), "Relay off: power %.0f W (limit %.0f W), current %.2f A (limit %.1f A)", id(power).state, id(power_limit).state, id(current).state, id(current_limit).state);
+            return std::string(buf);
+  - platform: template
+    name: "Overheating"
+    id: overheating
+    device_class: problem
+    lambda: |-
+      return id(ntc_temperature).state > id(temp_limit).state;
+    filters:
+      - delayed_on: 2s
+    on_press:
+      - lambda: id(vfault_active) = false;
+      - switch.turn_off: relay
+      - logger.log:
+          level: WARN
+          format: "overtemperature: relay off (temperature %.1f C, limit %.0f C)"
+          args: [ 'id(ntc_temperature).state', 'id(temp_limit).state' ]
+      - script.execute:
+          id: send_alert
+          title: "Shelly Plug M Gen3: overheating"
+          message: !lambda |-
+            char buf[120];
+            snprintf(buf, sizeof(buf), "Relay off: temperature %.1f C (limit %.0f C)", id(ntc_temperature).state, id(temp_limit).state);
+            return std::string(buf);
+  - platform: template
+    name: "Overvoltage"
+    id: overvoltage
+    device_class: problem
+    lambda: |-
+      return id(voltage).state > id(voltage_limit_high).state;
+    filters:
+      - delayed_on: 2s
+    on_press:
+      - lambda: |-
+          if (!id(vfault_active)) id(vfault_prev) = id(relay).state;
+          id(vfault_active) = true;
+          id(vfault_clear_count) = 0;
+      - switch.turn_off: relay
+      - logger.log:
+          level: WARN
+          format: "overvoltage: relay off (voltage %.1f V, limit %.0f V)"
+          args: [ 'id(voltage).state', 'id(voltage_limit_high).state' ]
+      - script.execute:
+          id: send_alert
+          title: "Shelly Plug M Gen3: overvoltage"
+          message: !lambda |-
+            char buf[120];
+            snprintf(buf, sizeof(buf), "Relay off: voltage %.1f V (limit high %.0f V)", id(voltage).state, id(voltage_limit_high).state);
+            return std::string(buf);
+  - platform: template
+    name: "Undervoltage"
+    id: undervoltage
+    device_class: problem
+    lambda: |-
+      return id(voltage).state < id(voltage_limit_low).state;
+    filters:
+      - delayed_on: 2s
+    on_press:
+      - lambda: |-
+          if (!id(vfault_active)) id(vfault_prev) = id(relay).state;
+          id(vfault_active) = true;
+          id(vfault_clear_count) = 0;
+      - switch.turn_off: relay
+      - logger.log:
+          level: WARN
+          format: "undervoltage: relay off (voltage %.1f V, limit %.0f V)"
+          args: [ 'id(voltage).state', 'id(voltage_limit_low).state' ]
+      - script.execute:
+          id: send_alert
+          title: "Shelly Plug M Gen3: undervoltage"
+          message: !lambda |-
+            char buf[120];
+            snprintf(buf, sizeof(buf), "Relay off: voltage %.1f V (limit low %.0f V)", id(voltage).state, id(voltage_limit_low).state);
+            return std::string(buf);
+
+  - platform: template
+    name: "Meter fault"
+    id: meter_fault
+    device_class: problem
+    lambda: |-
+      uint32_t now = millis();
+      if (now < 30000) return false;
+      return (now - id(meter_last_ms)) > 30000 || isnan(id(ntc_temperature).state);
+    filters:
+      - delayed_on: 2s
+    on_press:
+      - lambda: id(vfault_active) = false;
+      - switch.turn_off: relay
+      - logger.log:
+          level: WARN
+          format: "meter fault: relay off (no meter reading for %.0f s, temperature %.1f C)"
+          args: [ '(millis() - id(meter_last_ms)) / 1000.0f', 'id(ntc_temperature).state' ]
+      - script.execute:
+          id: send_alert
+          title: "Shelly Plug M Gen3: meter fault"
+          message: !lambda |-
+            char buf[120];
+            snprintf(buf, sizeof(buf), "Relay off: no meter reading for %.0f s or no valid temperature (%.1f C)", (millis() - id(meter_last_ms)) / 1000.0f, id(ntc_temperature).state);
+            return std::string(buf);
+
+number:
+  - platform: template
+    name: "Power limit"
+    id: power_limit
+    min_value: 0
+    max_value: 3000
+    step: 10
+    unit_of_measurement: "W"
+    optimistic: true
+    restore_value: true
+    initial_value: 3000
+  - platform: template
+    name: "Current limit"
+    id: current_limit
+    min_value: 0
+    max_value: 13
+    step: 0.1
+    unit_of_measurement: "A"
+    optimistic: true
+    restore_value: true
+    initial_value: 13
+  - platform: template
+    name: "Temperature limit"
+    id: temp_limit
+    min_value: 0
+    max_value: 100
+    step: 1
+    unit_of_measurement: "°C"
+    optimistic: true
+    restore_value: true
+    initial_value: 95
+  - platform: template
+    name: "Voltage limit high"
+    id: voltage_limit_high
+    min_value: 0
+    max_value: 300
+    step: 1
+    unit_of_measurement: "V"
+    optimistic: true
+    restore_value: true
+    initial_value: 280
+  - platform: template
+    name: "Voltage limit low"
+    id: voltage_limit_low
+    min_value: 0
+    max_value: 300
+    step: 1
+    unit_of_measurement: "V"
+    optimistic: true
+    restore_value: true
+    initial_value: 180
+  - platform: template
+    name: "Schedule on hour"
+    id: sched_on_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 8
+  - platform: template
+    name: "Schedule on minute"
+    id: sched_on_minute
+    min_value: 0
+    max_value: 59
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+  - platform: template
+    name: "Schedule off hour"
+    id: sched_off_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 20
+  - platform: template
+    name: "Schedule off minute"
+    id: sched_off_minute
+    min_value: 0
+    max_value: 59
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+  # 0 W switches the power alert off.
+  - platform: template
+    name: "Alert power threshold"
+    id: alert_power_threshold
+    min_value: 0
+    max_value: 3000
+    step: 10
+    unit_of_measurement: "W"
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+  - platform: template
+    name: "Night start hour"
+    id: night_start_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 22
+  - platform: template
+    name: "Night end hour"
+    id: night_end_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 7
+
+button:
+  - platform: restart
+    name: "Restart"
+    id: restart_button
+    entity_category: config
+
+uart:
+  id: bl0942_uart
+  tx_pin: GPIO4
+  rx_pin:
+    number: GPIO5
+    mode:
+      input: true
+      pullup: true
+  baud_rate: 4800
+  stop_bits: 1
+
+sensor:
+  # Reference values measured on one unit (free-shelly-ota issue #122); compare with a reference meter.
+  - platform: bl0942
+    uart_id: bl0942_uart
+    update_interval: 2s
+    voltage_reference: 14198.37
+    current_reference: 249839.95
+    power_reference: 553.98
+    energy_reference: 4754.98
+    voltage:
+      name: "Voltage"
+      id: voltage
+      on_value:
+        - lambda: id(meter_last_ms) = millis();
+    current:
+      name: "Current"
+      id: current
+    power:
+      name: "Power"
+      id: power
+    energy:
+      name: "Energy since restart"
+      id: energy
+    frequency:
+      name: "Frequency"
+      id: frequency
+  - platform: template
+    name: "Energy total"
+    id: energy_total
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    update_interval: 10s
+    lambda: |-
+      if (!id(energy_base_set)) {
+        float saved = id(energy_saved);
+        id(energy_base) = isnan(saved) ? 0.0f : saved;
+        id(energy_base_set) = true;
+        ESP_LOGI("energy", "energy total continues from %.3f kWh", id(energy_base));
+      }
+      return id(energy_base) + id(energy).state;
+  - platform: total_daily_energy
+    name: "Energy today"
+    id: energy_today
+    power_id: power
+    unit_of_measurement: kWh
+    accuracy_decimals: 3
+    filters:
+      - multiply: 0.001
+  - platform: template
+    name: "Energy this month"
+    id: energy_month
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    update_interval: 60s
+    lambda: |-
+      if (isnan(id(energy_total).state) || isnan(id(energy_month_start))) return {};
+      float m = id(energy_total).state - id(energy_month_start);
+      return m > 0.0f ? m : 0.0f;
+  - platform: uptime
+    name: "Uptime"
+    id: uptime_s
+    update_interval: 60s
+  - platform: template
+    name: "Total runtime"
+    id: total_runtime
+    unit_of_measurement: s
+    device_class: duration
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      if (!id(runtime_base_set)) {
+        id(runtime_base) = id(runtime_saved);
+        id(runtime_base_set) = true;
+      }
+      return id(runtime_base) + id(uptime_s).state;
+  - platform: template
+    name: "Switching cycles"
+    id: switching_cycles
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return id(switch_cycles);
+  # NTC on GPIO1: 10 kOhm at 25 C, B 3950, measured resistor 10 kOhm downstream (free-shelly-ota issue #122).
+  - platform: adc
+    id: ntc_adc
+    name: "NTC voltage"
+    pin: GPIO1
+    attenuation: 12db
+    update_interval: 10s
+  - platform: resistance
+    id: ntc_resistance
+    sensor: ntc_adc
+    configuration: DOWNSTREAM
+    resistor: 10kΩ
+    reference_voltage: 3.3V
+  - platform: ntc
+    id: ntc_temperature
+    name: "Temperature"
+    sensor: ntc_resistance
+    calibration:
+      b_constant: 3950
+      reference_temperature: 25°C
+      reference_resistance: 10kΩ
+
+output:
+  - platform: ledc
+    id: led_red
+    pin: GPIO18
+    inverted: true
+  - platform: ledc
+    id: led_green
+    pin: GPIO10
+    inverted: true
+  - platform: ledc
+    id: led_blue
+    pin: GPIO19
+    inverted: true
+
+light:
+  - platform: rgb
+    id: led
+    name: "LED"
+    red: led_red
+    green: led_green
+    blue: led_blue
+
+interval:
+  # Save the energy total every 5 minutes; a restart loses at most the last 5 minutes.
+  - interval: 5min
+    then:
+      - lambda: |-
+          if (!id(energy_base_set)) return;
+          float total = id(energy_base) + id(energy).state;
+          if (fabsf(total - id(energy_saved)) > 0.0005f) id(energy_saved) = total;
+  # Monthly total: start a new month at the first valid time after the month changed, also after downtime.
+  - interval: 60s
+    then:
+      - lambda: |-
+          auto now = id(ntp_time).now();
+          if (!now.is_valid() || !id(energy_base_set) || isnan(id(energy_total).state)) return;
+          int key = now.year * 12 + now.month;
+          if (id(energy_month_key) == 0) {
+            id(energy_month_key) = key;
+            if (isnan(id(energy_month_start))) id(energy_month_start) = id(energy_total).state;
+            return;
+          }
+          if (id(energy_month_key) != key) {
+            id(energy_month_start) = id(energy_total).state;
+            id(energy_month_key) = key;
+            ESP_LOGI("energy", "new month: monthly total starts at %.3f kWh", id(energy_month_start));
+          }
+  # Save the total runtime every 15 minutes.
+  - interval: 15min
+    then:
+      - lambda: |-
+          if (!id(runtime_base_set)) return;
+          id(runtime_saved) = id(runtime_base) + id(uptime_s).state;
+  # LED: off in night mode; load colour while the relay is on (green 0 %, yellow 50 %, red 100 % of the power limit);
+  # with the relay off only a status colour when the network is down (blue blink on the fallback access point,
+  # red blink without Wi-Fi). Otherwise the LED is left as it is.
+  - interval: 500ms
+    then:
+      - lambda: |-
+          auto now = id(ntp_time).now();
+          int hour = now.hour;
+          int start = (int) id(night_start_hour).state;
+          int end = (int) id(night_end_hour).state;
+          bool night = id(night_mode).state && now.is_valid() &&
+                       (start <= end ? (hour >= start && hour < end) : (hour >= start || hour < end));
+          auto call = id(led).make_call();
+          if (night) {
+            if (id(led).remote_values.is_on()) {
+              call.set_state(false);
+              call.perform();
+            }
+            return;
+          }
+          if (id(relay).state) {
+            float limit = id(power_limit).state;
+            if (!(limit > 0.0f) || isnan(id(power).state)) return;
+            float p = id(power).state / limit;
+            if (p < 0.0f) p = 0.0f;
+            if (p > 1.0f) p = 1.0f;
+            float r = (p <= 0.5f) ? p / 0.5f : 1.0f;
+            float g = (p <= 0.5f) ? 1.0f : 1.0f - (p - 0.5f) / 0.5f;
+            auto &v = id(led).remote_values;
+            if (v.is_on() && fabsf(v.get_red() - r) < 0.05f && fabsf(v.get_green() - g) < 0.05f) return;
+            call.set_rgb(r, g, 0.0f);
+            call.set_brightness(0.5f);
+            call.set_transition_length(0);
+            call.perform();
+            return;
+          }
+          bool ap = wifi::global_wifi_component->is_ap_active();
+          bool lost = !wifi::global_wifi_component->is_connected();
+          if (!ap && !lost) {
+            if (id(led_status_shown)) {
+              id(led_status_shown) = false;
+              call.set_state(false);
+              call.set_transition_length(0);
+              call.perform();
+            }
+            return;
+          }
+          id(led_status_shown) = true;
+          if ((millis() % 2000UL) < (ap ? 1000UL : 500UL)) {
+            if (ap) {
+              call.set_rgb(0.0f, 0.0f, 1.0f);
+            } else {
+              call.set_rgb(1.0f, 0.0f, 0.0f);
+            }
+            call.set_brightness(0.5f);
+          } else {
+            call.set_state(false);
+          }
+          call.set_transition_length(0);
+          call.perform();
+  # Daily schedule: acts once on each on and off time; manual changes in between stay. An event missed while the
+  # plug was down is applied once after boot. Switching the schedule on or changing its times does not act at once.
+  - interval: 10s
+    then:
+      - lambda: |-
+          if (!id(schedule_enabled).state) {
+            id(sched_cfg) = -1;
+            return;
+          }
+          auto now = id(ntp_time).now();
+          if (!now.is_valid()) return;
+          int minutes = now.hour * 60 + now.minute;
+          int on = (int) id(sched_on_hour).state * 60 + (int) id(sched_on_minute).state;
+          int off = (int) id(sched_off_hour).state * 60 + (int) id(sched_off_minute).state;
+          if (on == off) return;
+          // The latest on or off time that has passed (today or yesterday), as an absolute minute.
+          int ago_on = (minutes - on + 1440) % 1440;
+          int ago_off = (minutes - off + 1440) % 1440;
+          int ev_kind = (ago_on <= ago_off) ? 0 : 1;
+          int ago = ev_kind == 0 ? ago_on : ago_off;
+          int ev = (int) ((now.timestamp / 60 - ago) * 2 + ev_kind);
+          int cfg = on * 1440 + off;
+          if (cfg != id(sched_cfg) || id(sched_last_event) == 0) {
+            id(sched_cfg) = cfg;
+            id(sched_last_event) = ev;
+            return;
+          }
+          // Up to 2 minutes of slack: the same event seen again one minute later is not a new one.
+          if (abs(ev - id(sched_last_event)) <= 4) return;
+          id(sched_last_event) = ev;
+          if (ev_kind == 0) {
+            id(relay).turn_on();
+            ESP_LOGI("schedule", "relay on (scheduled)");
+          } else {
+            id(relay).turn_off();
+            ESP_LOGI("schedule", "relay off (scheduled)");
+          }
+  # Power alert threshold (0 W = off) and voltage auto recovery.
+  - interval: 10s
+    then:
+      - lambda: |-
+          float threshold = id(alert_power_threshold).state;
+          if (threshold > 0.0f && !isnan(id(power).state) && id(power).state > threshold) {
+            if (!id(power_alert_latched)) {
+              id(power_alert_latched) = true;
+              char buf[120];
+              snprintf(buf, sizeof(buf), "Power %.0f W is above the alert threshold %.0f W", id(power).state, threshold);
+              id(send_alert).execute("Shelly Plug M Gen3: power", std::string(buf));
+            }
+          } else if (threshold <= 0.0f || id(power).state < 0.8f * threshold) {
+            id(power_alert_latched) = false;
+          }
+          if (!id(vfault_active) || !id(voltage_auto_recovery).state) return;
+          float v = id(voltage).state;
+          if (isnan(v) || v > id(voltage_limit_high).state || v < id(voltage_limit_low).state) {
+            id(vfault_clear_count) = 0;
+            return;
+          }
+          id(vfault_clear_count) = id(vfault_clear_count) + 1;
+          if (id(vfault_clear_count) < 3) return;
+          id(vfault_active) = false;
+          if (id(vfault_prev)) {
+            id(relay).turn_on();
+            ESP_LOGI("protect", "voltage in range for 30 s: relay on (auto recovery)");
+            id(send_alert).execute("Shelly Plug M Gen3: voltage recovered", std::string("Relay on: voltage back in range"));
+          }
+
+ssh_console:
+  username: ${ssh_user}
+  password: !secret ssh_password
+  host_key: !secret ssh_host_key
+  authorized_keys: !secret ssh_authorized_keys
+  relay: relay
+  led: led
+  voltage: voltage
+  current: current
+  power: power
+  ntc: ntc_temperature

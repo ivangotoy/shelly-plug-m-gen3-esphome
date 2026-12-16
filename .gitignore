@@ -1,0 +1,11 @@
+# secrets
+work/secrets.yaml
+work/ssh_host_ed25519_key
+work/ssh_host_ed25519_key.pub
+
+# build output and caches
+out/
+work/.esphome/
+work/*.log
+__pycache__/
+*.pyc

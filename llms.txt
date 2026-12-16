@@ -1,0 +1,25 @@
+# Shelly Plug M Gen3 ESPHome firmware
+
+> Open-source ESPHome firmware for the Shelly Plug M Gen3 (S3PL-30110EU, ESP32-C3, BL0942 meter), flashed from stock Shelly
+> firmware 2.2.0 over Wi-Fi with free-shelly-ota. Local only: web page, Prometheus metrics, SSH console, cut-offs, Gotify alerts,
+> schedule, energy totals. Going back to stock needs UART: opening the plug and soldering to its UART pads.
+
+Key facts:
+- Model S3PL-30110EU; ESP32-C3, 8 MB flash; relay GPIO0, button GPIO7, NTC GPIO1, BL0942 UART TX GPIO4 / RX GPIO5 (4800 baud on the tested unit, upstream lists 9600),
+  RGB LED GPIO18/GPIO10/GPIO19 active low.
+- Conversion: free-shelly-ota `fetch PlugMG3`, `scripts/build.sh`, `ota.py send PlugMG3 <zip> --ip <plug>`; later updates over
+  ESPHome OTA port 3232.
+- Requires stock firmware 2.2.0 or later (2.2.0 partition layout, app slots 0x300000).
+- Loses the Shelly app, Shelly Cloud, Matter and Shelly support; no network way back to stock.
+- `api: reboot_timeout: 0s` so it runs without Home Assistant.
+
+## Docs
+- [README](README.md): features, disclaimer, step-by-step conversion, updates, FAQ
+- [Way back to Shelly firmware over UART](README.md#way-back-to-shelly-firmware)
+- [ESPHome configuration](work/plugm-full.yaml)
+- [Secrets template](work/secrets.yaml.example)
+- [SSH console component](work/components/ssh_console/ssh_console.cpp)
+
+## Related
+- [free-shelly-ota PlugMG3 page](https://github.com/oxynatOr/free-shelly-ota/blob/main/docs/devices/PlugMG3.md)
+- [Recovery over UART](https://github.com/oxynatOr/free-shelly-ota/blob/main/docs/recovery-uart.md)
