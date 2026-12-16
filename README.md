@@ -208,7 +208,7 @@ whole run in `logs/` for a report. Shelly's settings and Wi-Fi are gone after th
 No plug has yet been converted from stock straight to this exact image (see [What was tested](#what-was-tested)); if no access
 point appears after a power cycle, only UART helps.
 
-With no Wi-Fi saved, ESPHome opens its fallback access point about 1 minute after boot (ESPHome's default `ap_timeout`).
+With no Wi-Fi saved, ESPHome opens its fallback access point about 90 seconds after boot (ESPHome's default `ap_timeout`).
 
 1. Join the Wi-Fi network **`PlugMG3-fallback`** with the `ap_password` from your secrets.
 2. The captive portal opens (or browse to `http://192.168.4.1`); choose your Wi-Fi and enter its password.
