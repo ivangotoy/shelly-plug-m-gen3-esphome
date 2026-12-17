@@ -335,7 +335,6 @@ free-shelly-ota lists other devices.
 | `work/PlugMG3-stock-2.2.0.csv` | Shelly 2.2.0 partition table (from free-shelly-ota, Apache-2.0, see `LICENSES/`) |
 | `work/secrets.yaml.example` | the keys `work/secrets.yaml` needs |
 | `scripts/build.sh`, `scripts/upload.sh` | build and OTA update |
-| `llms.txt` | short summary for AI assistants and crawlers |
 
 ## Credits and licence
 
