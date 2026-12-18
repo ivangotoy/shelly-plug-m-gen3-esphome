@@ -118,8 +118,11 @@ struct AsyncWebHandler {
   virtual void handleBody(AsyncWebServerRequest*,uint8_t*,size_t,size_t,size_t)=0;
   virtual void handleRequest(AsyncWebServerRequest*)=0;
 };
-int submitted=0;
-void web_job_(AsyncWebServerRequest*,int k,std::string&&,uint64_t=0,const char* =""){submitted=k;}
+// The web job hand-over (plug_ext.h web_job_): records the job; job_busy answers like a busy loop (503).
+int submitted=0; uint64_t sub_arg=0; std::string sub_from, sub_body; bool job_busy=false;
+void web_job_(AsyncWebServerRequest*r,int k,std::string&&in,uint64_t a=0,const char*from=""){
+  if(job_busy){r->send(503,"text/plain","busy"); return;}
+  submitted=k; sub_arg=a; sub_from=from; sub_body=in; r->rc=200;}
 const char *req_query_(AsyncWebServerRequest*r){return r->query.c_str();}
 #define ESP_LOGW(...) ((void)0)
 struct AppStub {
@@ -213,15 +216,12 @@ namespace api { struct Server {noise::Ctx ctx; noise::psk_t saved{}, flash{}; bo
   void clear(){ctx.k.fill(0); ctx.has=false; saved=ctx.k;}
   void activate(){if(pend){ctx.k=flash; ctx.has=true; saved=flash; pend=false;}}};
 Server srv; Server* global_api_server=&srv; }
-// The unit's NVS namespace (plug_ext.h UNIT_NS, nvs_str_) for safe_mode_unit_ap_().
-using nvs_handle_t=int;
-enum {NVS_READONLY};
-static const char *const UNIT_NS="plugunit";
+// The credential reader (glue/creds.h, tested in provision_store.cpp) for safe_mode_unit_ap_(): unit_nvs holds what
+// it returns.
 std::map<std::string,std::string> unit_nvs;
-int nvs_open(const char* ns,int,nvs_handle_t* h){*h=1; return std::string(ns)==UNIT_NS?ESP_OK:-1;}
-void nvs_close(nvs_handle_t){}
-bool nvs_str_(nvs_handle_t,const char* k,char* out,size_t n){
-  auto it=unit_nvs.find(k); if(it==unit_nvs.end()||it->second.empty()){out[0]=0; return false;}
+bool cred_value_(Cred c,char* out,size_t n){
+  auto it=unit_nvs.find("ap_pass");
+  if(c!=Cred::AP_PASS||it==unit_nvs.end()||it->second.empty()){out[0]=0; return false;}
   snprintf(out,n,"%s",it->second.c_str()); return true;}
 #include "glue/maint.h"
 #include "glue/energy.h"
@@ -516,6 +516,44 @@ TEST(settings_form_refused){
   h.handleBody(&m,s,2,0,2); submitted=0; h.handleRequest(&m); CHECK(submitted==0 && m.rc==415);
   AsyncWebServerRequest b{"/settings"}; b.query="apply=0"; b.size=2;
   h.handleBody(&b,s,2,0,2); submitted=0; h.handleRequest(&b); CHECK(submitted==2);
+}
+// Settings route matrix: exact answer codes of POST /settings through the handler (body in 1024 B chunks, as the
+// web server hands it over). The login is checked before the handler by ESPHome's guard (add_handler): a refused
+// request gets 401 and no body chunk reaches the handler, so the next request starts clean.
+static int post_settings_(SettingsHandler &h, const char *q, size_t total, bool authed = true) {
+  AsyncWebServerRequest a{"/settings"}; a.query=q; a.size=total;
+  std::string body(total,'x');
+  for(size_t i=0;i<total;i+=1024){
+    size_t n=std::min<size_t>(1024,total-i);
+    if(authed) h.handleBody(&a,reinterpret_cast<uint8_t*>(&body[i]),n,i,total);
+  }
+  submitted=0; sub_arg=0; sub_from.clear(); sub_body.clear();
+  if(!authed){a.send(401,"text/plain",""); return a.rc;}
+  h.handleRequest(&a); return a.rc;
+}
+TEST(Q2_settings_route_matrix){
+  SettingsHandler h;
+  CHECK(post_settings_(h,"apply=0",4096)==200 && submitted==2 && sub_body.size()==4096 && sub_from=="");
+  CHECK(post_settings_(h,"apply=1&check=0123abcd&from=plugmg3-a1b2c3",2)==200 && submitted==3 &&
+        sub_arg==0x0123abcdULL+1 && sub_from=="plugmg3-a1b2c3");
+  CHECK(post_settings_(h,"apply=0&from=abcdefghijklmnopqrstuvw",2)==200 && submitted==2 &&
+        sub_from=="abcdefghijklmnopqrstuvw");
+  CHECK(post_settings_(h,"apply=1&check=0123abcd&from=plugmg3-a1b2c3&",2)==400 && submitted==0);
+  CHECK(post_settings_(h,"apply=1&check=0123abcg",2)==400 && submitted==0);
+  CHECK(post_settings_(h,"apply=0&from=abcdefghijklmnopqrstuvwx",2)==400 && submitted==0);
+  CHECK(post_settings_(h,"apply=0",4097)==413 && submitted==0);
+  CHECK(post_settings_(h,"apply=0",2,false)==401 && submitted==0);
+  CHECK(post_settings_(h,"apply=0",0)==400 && submitted==0);
+  job_busy=true;
+  CHECK(post_settings_(h,"apply=1&check=0123abcd&from=plugmg3-a1b2c3",2)==503 && submitted==0);
+  job_busy=false;
+  CHECK(post_settings_(h,"apply=0",2)==200 && submitted==2);
+}
+// GET /trip_trace: a loop job (7) like /state.json, no arguments and no body.
+TEST(N3_trip_trace_route){
+  SettingsHandler h; AsyncWebServerRequest a{"/trip_trace"};
+  a.query=""; submitted=0; h.handleRequest(&a); CHECK(submitted==7);
+  a.query="x=1"; a.rc=0; submitted=0; h.handleRequest(&a); CHECK(submitted==0 && a.rc==400);
 }
 TEST(import_off_grid){CHECK(number_check(86399.95f,1,86400,1)!=nullptr);}
 TEST(import_below_zero){CHECK(number_check(-0.0000005f,0,1,.00001f)!=nullptr);}

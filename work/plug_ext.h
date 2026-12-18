@@ -78,6 +78,7 @@ struct Plug {
   plogic::EnergyCounter ec;
   plogic::Accounting acct;
   plogic::RunReceipt receipt;  // the last run, RAM only
+  plogic::TripTrace trace;     // readings before a trip, RAM only (GET /trip_trace)
   plogic::Scheduler sched;
   plogic::SchedCfg sched_cfg{};
   plogic::AlertQueue alerts;
@@ -175,22 +176,7 @@ inline Unit &U() {
   return u;
 }
 
-inline bool nvs_str_(nvs_handle_t h, const char *key, char *out, size_t n) {
-  size_t len = n;
-  if (nvs_get_str(h, key, out, &len) != ESP_OK) {
-    out[0] = '\0';
-    return false;
-  }
-  return out[0] != '\0';
-}
-inline bool nvs_str_(nvs_handle_t h, const char *key, std::string &out) {
-  size_t len = 0;
-  if (nvs_get_str(h, key, nullptr, &len) != ESP_OK || len <= 1) return false;
-  out.resize(len);
-  if (nvs_get_str(h, key, &out[0], &len) != ESP_OK) return false;
-  out.resize(len - 1);
-  return true;
-}
+#include "glue/creds.h"
 
 // The API server loads its key in its own setup (priority 200); before that the saved key decides.
 inline bool api_key_set() {
@@ -238,18 +224,36 @@ inline void unit_boot() {
   noise::psk_t psk{};
   u.key_at_boot = api::load_saved_noise_psk(psk);
   psk.fill(0);
+  // The credentials through the one reader (glue/creds.h): the selected bank, else the legacy keys. Nothing written.
+  CredSrc src = CredSrc::LEGACY;
+  const char *note = "";
+  uint32_t gen = 0;
+  std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[plogic::CRED_BANK_MAX + 1]);
   nvs_handle_t h;
-  if (nvs_open(UNIT_NS, NVS_READONLY, &h) == ESP_OK) {
-    u.web_set = nvs_str_(h, "web_user", u.web_user, sizeof(u.web_user)) &&
-                nvs_str_(h, "web_pass", u.web_pass, sizeof(u.web_pass));
-    u.ap_set = nvs_str_(h, "ap_pass", u.ap_pass, sizeof(u.ap_pass));
-    u.gotify_set = nvs_str_(h, "gotify", u.gotify, sizeof(u.gotify));
-    std::string v;
-    if (nvs_str_(h, "ssh_user", v)) id(ssh).set_username(v);
-    if (nvs_str_(h, "ssh_pass", v)) id(ssh).set_password(v);
-    if (nvs_str_(h, "ssh_keys", v)) id(ssh).set_authorized_keys(v);
-    if (nvs_str_(h, "ssh_hk", v)) id(ssh).set_host_key(v);
+  if (!buf) {
+    note = "no memory to read the credentials";
+  } else if (nvs_open(UNIT_NS, NVS_READONLY, &h) == ESP_OK) {
+    plogic::CredView v;
+    src = cred_load_(h, buf.get(), v, gen, note);
     nvs_close(h);
+    using plogic::Cred;
+    u.web_set = v.get(Cred::WEB_USER, u.web_user, sizeof(u.web_user)) &&
+                v.get(Cred::WEB_PASS, u.web_pass, sizeof(u.web_pass));
+    u.ap_set = v.get(Cred::AP_PASS, u.ap_pass, sizeof(u.ap_pass));
+    u.gotify_set = v.get(Cred::GOTIFY_TOKEN, u.gotify, sizeof(u.gotify));
+    auto str = [&v](Cred c, std::string &o) {
+      int k = (int) c;
+      if (v.p[k] == nullptr || v.n[k] == 0) return false;
+      o.assign(v.p[k], v.n[k]);
+      return true;
+    };
+    std::string s;
+    if (str(Cred::SSH_USER, s)) id(ssh).set_username(s);
+    if (str(Cred::SSH_PASS, s)) id(ssh).set_password(s);
+    if (str(Cred::SSH_KEYS, s)) id(ssh).set_authorized_keys(s);
+    if (str(Cred::SSH_HOST_KEY, s)) id(ssh).set_host_key(s);
+    std::fill(s.begin(), s.end(), '\0');
+    memset(buf.get(), 0, plogic::CRED_BANK_MAX + 1);
   }
   // No web login yet: a random one nobody knows, so the page stays closed until the unit is provisioned.
   if (!u.web_set) {
@@ -272,14 +276,15 @@ inline void unit_boot() {
   ESP_LOGI(PX_TAG, "unit %s (%s): API key %s, web login %s, access point password %s, Gotify token %s", u.name,
            u.legacy ? "kept name of the earlier image" : "name from the MAC", u.key_at_boot ? "set" : "NOT SET",
            u.web_set ? "set" : "NOT SET", u.ap_set ? "set" : "fleet default", u.gotify_set ? "set" : "NOT SET");
+  if (note[0]) {
+    ESP_LOGW(PX_TAG, "credentials: %s; from %s (generation %u)", note, cred_src_text(src), (unsigned) gen);
+  } else {
+    ESP_LOGI(PX_TAG, "credentials from %s (generation %u)", cred_src_text(src), (unsigned) gen);
+  }
 }
 
-// Typed provisioning (API actions, no generic setter). Only on a keyed session: with a key active the API
-// Accepts no plaintext or zero-key session at all. a setter only stages its value (key "s_<name>", first
-// character 'v' + value, or 'x' = remove); "apply_unit" moves every staged value into place in one NVS commit and
-// restarts. A restart without apply drops the staged values, so the unit never boots with a partial set.
-static const char *const PROV_KEYS[] = {"web_user", "web_pass", "ssh_user", "ssh_pass", "ssh_keys", "ssh_hk",
-                                        "ap_pass",  "gotify"};
+// Staging (glue/creds.h): only on a keyed session: with a key active the API accepts no plaintext or zero-key session
+// at all.
 inline bool prov_write_(const char *key, const StringRef &v) {
   std::string s;
   s.reserve(v.size() + 1);
@@ -292,55 +297,6 @@ inline bool prov_write_(const char *key, const StringRef &v) {
   bool ok = nvs_set_str(h, sk, s.c_str()) == ESP_OK && nvs_commit(h) == ESP_OK;
   nvs_close(h);
   std::fill(s.begin(), s.end(), '\0');
-  return ok;
-}
-// apply_unit: the staged values into place, staged keys removed, one commit. Every staged value is read and checked
-// first (only "not found" means not staged; PROV_KEYS is in the order of plogic::Cred): a read error or an invalid
-// value writes nothing and answers false (the staged values stay for another apply; the next boot drops them).
-// False on a later NVS error too (live values written before it are the new ones).
-inline bool prov_commit_staged_() {
-  nvs_handle_t h;
-  if (nvs_open(UNIT_NS, NVS_READWRITE, &h) != ESP_OK) return false;
-  constexpr size_t count = sizeof(PROV_KEYS) / sizeof(PROV_KEYS[0]);
-  static_assert(count == sizeof(plogic::CRED_MAX) / sizeof(plogic::CRED_MAX[0]), "one PROV_KEYS entry per Cred");
-  std::string staged[count];
-  bool ok = true;
-  for (size_t i = 0; i < count; ++i) {
-    char sk[16];
-    snprintf(sk, sizeof(sk), "s_%s", PROV_KEYS[i]);
-    size_t n = 0;
-    esp_err_t rc = nvs_get_str(h, sk, nullptr, &n);
-    if (rc == ESP_ERR_NVS_NOT_FOUND) continue;
-    if (rc != ESP_OK || n < 2 || n > plogic::CRED_MAX[i] + 2) {
-      ok = false;
-      break;
-    }
-    auto &s = staged[i];
-    s.resize(n);
-    if (nvs_get_str(h, sk, &s[0], &n) != ESP_OK || n != s.size() ||
-        !((s[0] == 'x' && n == 2) ||
-          (s[0] == 'v' && n > 2 && plogic::cred_check(static_cast<plogic::Cred>(i), s.data() + 1, n - 2) == nullptr))) {
-      ok = false;
-      break;
-    }
-  }
-  for (size_t i = 0; ok && i < count; ++i) {
-    const auto &s = staged[i];
-    if (s.empty()) continue;
-    esp_err_t e = s[0] == 'v' ? nvs_set_str(h, PROV_KEYS[i], s.c_str() + 1) : nvs_erase_key(h, PROV_KEYS[i]);
-    if (e != ESP_OK && !(s[0] == 'x' && e == ESP_ERR_NVS_NOT_FOUND)) ok = false;
-  }
-  for (auto &s : staged) std::fill(s.begin(), s.end(), '\0');
-  if (ok) {
-    for (const char *key : PROV_KEYS) {
-      char sk[16];
-      snprintf(sk, sizeof(sk), "s_%s", key);
-      esp_err_t e = nvs_erase_key(h, sk);
-      if (e != ESP_OK && e != ESP_ERR_NVS_NOT_FOUND) ok = false;
-    }
-  }
-  ok = nvs_commit(h) == ESP_OK && ok;
-  nvs_close(h);
   return ok;
 }
 // Boot: staged values of an earlier boot were never applied: dropped.
@@ -580,7 +536,10 @@ inline void reset_trip() {
   snap_();
   Decision d = p.ctrl.reset_trip(now_ms(), ctx(), p.in.t, id(temp_limit).state, p.io);
   log_last_();
-  if (d.accepted) alert("trip reset", "Trip latch reset by user; the relay stays off until switched on");
+  if (d.accepted) {
+    p.trace.reset();  // the readings of that trip go with its latch
+    alert("trip reset", "Trip latch reset by user; the relay stays off until switched on");
+  }
 }
 
 // One-shot timer.
@@ -634,8 +593,9 @@ inline void eval_protection_(uint64_t now) {
   bool tripped = false;
   if (b && p.ctrl.cmd) {
     snap_();
-    tripped = p.ctrl.trip(b, p.in.v, p.in.i, p.in.w, p.in.t, epoch_now(), id(voltage_auto_recovery).state, now, ctx(),
-                          p.io);
+    // The relay opens first, then the readings before the trip are frozen (plogic::trip_traced).
+    tripped = plogic::trip_traced(p.ctrl, p.trace, b, p.in.v, p.in.i, p.in.w, p.in.t, epoch_now(),
+                                  id(voltage_auto_recovery).state, now, ctx(), p.io, p.in.frame_ms);
     after_();
     if (tripped) {
       p.cnt.trips++;
@@ -716,6 +676,7 @@ inline void on_power(float w) {
   p.fv_set = p.fi_set = false;
   uint64_t now = now_ms();
   if (!complete || !p.in.on_frame(p.fv, p.fi, w, now)) return;
+  p.trace.sample(now, p.in);  // before the protection check, so a tripping frame is in the trace
   eval_protection_(now);
   plogic::Ctx c = ctx();
   Decision d{};
@@ -1916,6 +1877,18 @@ inline void json_off_in_(std::string &o, const plogic::Controller &c, uint64_t n
 }
 
 // One bounded snapshot for the landing page and the update check (main loop). Unknown values are null.
+// GET /trip_trace: the readings before the last trip (or the running ones while none is frozen), made on the loop in a
+// buffer of at most plogic::TRIP_TRACE_JSON_MAX bytes.
+inline int trip_trace_json_(std::string &out) {
+  out.assign(plogic::TRIP_TRACE_JSON_MAX, '\0');
+  size_t n = P().trace.json(now_ms(), &out[0], out.size());
+  if (n == 0) {
+    out = "{\"error\":\"trace too long\"}";
+    return 500;
+  }
+  out.resize(n);
+  return 200;
+}
 inline std::string state_json_() {
   auto &p = P();
   uint64_t now = now_ms();
@@ -2032,7 +2005,7 @@ struct WebJob {
   Mutex busy;
   SemaphoreHandle_t done{nullptr};
   std::atomic<int> state{0};  // 0 idle, 1 queued, 2 running, 3 done
-  int kind{0};                // 1 export, 2 check import, 3 apply import, 4 nonce, 5 confirm, 6 state
+  int kind{0};                // 1 export, 2 check import, 3 apply import, 4 nonce, 5 confirm, 6 state, 7 trip trace
   uint64_t arg{0};            // nonce (5), revision (4) or check digest + 1 (3, 0 = none)
   std::string in, out;
   std::string from;           // import: the source unit the owner confirmed (from=), "" = this unit
@@ -2060,6 +2033,7 @@ inline void web_job_run_() {
       j.out = state_json_();
       j.code = 200;
       break;
+    case 7: j.code = trip_trace_json_(j.out); break;
     default: j.code = 500;
   }
   j.in.clear();

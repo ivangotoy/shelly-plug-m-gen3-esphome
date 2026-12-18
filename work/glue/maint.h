@@ -58,7 +58,7 @@ inline bool apply_unit() {
     prov_err_() = "update check record not saved";
     return false;
   }
-  if (!prov_commit_staged_()) {  // The staged values into place in one commit, else no restart
+  if (!prov_commit_staged_()) {  // The staged values into place as one set (glue/creds.h), else no restart
     ESP_LOGE(PX_TAG, "apply_unit refused: staged values not committed");
     prov_err_() = "staged values not committed";
     return false;
@@ -144,12 +144,7 @@ inline void ota_end(bool ok) {
 // point of a unit with stored Wi-Fi starts only later, after its connection fails.
 inline void safe_mode_unit_ap_() {
   char pass[64];
-  bool have = false;
-  nvs_handle_t h;
-  if (nvs_open(UNIT_NS, NVS_READONLY, &h) == ESP_OK) {
-    have = nvs_str_(h, "ap_pass", pass, sizeof(pass));
-    nvs_close(h);
-  }
+  bool have = cred_value_(plogic::Cred::AP_PASS, pass, sizeof(pass));  // the same reader as unit_boot (glue/creds.h)
   auto *w = wifi::global_wifi_component;
   if (have && w != nullptr) {
     wifi::WiFiAP ap = w->get_ap();

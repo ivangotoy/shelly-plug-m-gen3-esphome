@@ -172,6 +172,9 @@ api:
 # restart). In safe mode the saved key alone. The web upload that captive_portal brings (POST /update, no key check,
 # no login in safe mode) is refused in every boot mode. The API of a unit without its key stays closed until the
 # enrollment window is opened by a button press (see components/ota_key_required).
+# Frame sizes of the project sources for the build's stack report (scripts/build.sh, tests/stack_report.py).
+stack_usage:
+
 ota_key_required:
   ota_id: ota_native
   admit: !lambda "return plugext::ota_admit();"

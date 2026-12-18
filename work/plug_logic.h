@@ -1589,6 +1589,107 @@ struct RunReceipt {
     }
   }
 };
+
+// Readings before a trip, RAM only (lost at a restart, never written to flash): the last 16 meter frames (each once,
+// already calibrated), with V, A, signed W, temperature and whether the frame was trusted (no gap, not frozen) and
+// the temperature valid and fresh. A trip freezes them after the relay is open (trip_traced: the controller first,
+// then only a copy of a few numbers here; no text, allocation or flash before the OFF); a trip for missing meter
+// frames (none for longer than METER_FAULT_MS) adds a gap record at the trip time. Frozen, later frames do not change them and a later trip (after a
+// voltage recovery) keeps the first; "Reset trip" clears them. Text only on request, from the loop, in a bounded
+// buffer (json()).
+constexpr uint8_t TR_TRUSTED = 1, TR_TEMP = 2, TR_GAP = 4;
+struct TraceRec {
+  uint32_t ms;  // monotonic time, low 32 bits
+  float v, i, w, t;
+  uint8_t flags;  // TR_*
+};
+struct TripTrace {
+  static constexpr int N = 16;
+  TraceRec r[N]{};
+  uint32_t at_ms{0};  // freeze time
+  uint32_t seq{0};    // decision number of the trip
+  uint8_t head{0}, n{0}, bits{0};
+  bool frozen{false};
+
+  void push_(const TraceRec &x) {
+    this->r[this->head] = x;
+    this->head = (uint8_t) ((this->head + 1) % N);
+    if (this->n < N) this->n++;
+  }
+  const TraceRec &at_(int k) const { return this->r[(this->head + N - this->n + k) % N]; }  // k = 0 is the oldest
+  // Once per accepted frame (the same poll again is not a new frame).
+  void sample(uint64_t now, const Inputs &in) {
+    if (this->frozen) return;
+    uint32_t m = (uint32_t) now;
+    if (this->n && this->at_(this->n - 1).ms == m && !(this->at_(this->n - 1).flags & TR_GAP)) return;
+    uint8_t f = 0;
+    if (in.streak > 0) f |= TR_TRUSTED;
+    if (in.temp_valid && in.temp_ms != 0 && now - in.temp_ms <= TEMP_FRESH_MS) f |= TR_TEMP;
+    this->push_(TraceRec{m, in.v, in.i, in.w, in.t, f});
+  }
+  // frame_ms: the last accepted frame (0 = none); the gap record only when frames are missing, not for a meter fault
+  // of a stale temperature or a frozen meter.
+  void freeze(uint64_t now, uint32_t trip_seq, uint8_t trip_bits, uint64_t frame_ms) {
+    if (this->frozen) return;
+    if ((trip_bits & F_METER) && (frame_ms == 0 || now - frame_ms > METER_FAULT_MS)) {
+      this->push_(TraceRec{(uint32_t) now, NAN, NAN, NAN, NAN, TR_GAP});
+    }
+    this->at_ms = (uint32_t) now;
+    this->seq = trip_seq;
+    this->bits = trip_bits;
+    this->frozen = true;
+  }
+  void reset() { *this = TripTrace{}; }
+  // JSON into b (at most cap bytes with the terminator); the length, or 0 when it did not fit. dt_ms counts back from
+  // the trip (frozen) or from now.
+  size_t json(uint64_t now, char *b, size_t cap) const {
+    char names[64];
+    fault_names(this->bits, names, sizeof(names));
+    uint32_t ref = this->frozen ? this->at_ms : (uint32_t) now;
+    size_t len = 0;
+    auto put = [&](const char *fmt, auto... a) {
+      if (len >= cap) return;
+      int w = snprintf(b + len, cap - len, fmt, a...);
+      len = (w < 0 || (size_t) w >= cap - len) ? cap : len + (size_t) w;
+    };
+    auto num = [](char *o, size_t m, float x, const char *fmt) {
+      if (std::isfinite(x)) {
+        snprintf(o, m, fmt, (double) x);
+      } else {
+        snprintf(o, m, "null");
+      }
+    };
+    if (this->frozen) {
+      put("{\"frozen\":true,\"decision\":%u,\"trip\":\"%s\",\"records\":[", (unsigned) this->seq, names);
+    } else {
+      put("{\"frozen\":false,\"records\":[");
+    }
+    for (int k = 0; k < this->n; k++) {
+      const TraceRec &x = this->at_(k);
+      char v[16], i[16], w[16], t[16];
+      num(v, sizeof(v), x.v, "%.1f");
+      num(i, sizeof(i), x.i, "%.3f");
+      num(w, sizeof(w), x.w, "%.1f");
+      num(t, sizeof(t), x.t, "%.1f");
+      put("%s{\"dt_ms\":%ld,\"v\":%s,\"a\":%s,\"w\":%s,\"t\":%s,\"trusted\":%s,\"temp_ok\":%s,\"gap\":%s}", k ? "," : "",
+          (long) (int32_t) (x.ms - ref), v, i, w, t, (x.flags & TR_TRUSTED) ? "true" : "false",
+          (x.flags & TR_TEMP) ? "true" : "false", (x.flags & TR_GAP) ? "true" : "false");
+    }
+    put("]}");
+    return len >= cap ? 0 : len;
+  }
+};
+static_assert(sizeof(TripTrace) <= 512, "trip trace: at most 512 B of RAM");
+constexpr size_t TRIP_TRACE_JSON_MAX = 2048;
+// A protection trip with its readings: the controller opens the relay first, then the readings are frozen with the
+// trip's decision number (frame_ms: the last accepted meter frame, for the gap record).
+inline bool trip_traced(Controller &c, TripTrace &tr, uint8_t bits, float v, float i, float w, float t, int64_t epoch,
+                        bool recovery_enabled, uint64_t now, const Ctx &ctx, Io &io, uint64_t frame_ms) {
+  bool tripped = c.trip(bits, v, i, w, t, epoch, recovery_enabled, now, ctx, io);
+  if (tripped) tr.freeze(now, c.last.seq, bits, frame_ms);
+  return tripped;
+}
+
 // "last_run" of /state.json: one fixed object, null before the first completed run of this boot.
 inline int receipt_json(const RunReceipt &r, char *b, size_t n) {
   if (!r.have) return snprintf(b, n, "\"last_run\":null,");
@@ -2562,6 +2663,109 @@ inline const char *cred_check(Cred c, const char *v, size_t len) {
 }
 // A unit switches on only when it is commissioned: its own API key and web login exist.
 inline bool commissioned(bool api_key, bool web_login) { return api_key && web_login; }
+
+// Credential banks: the eight credentials as one set, so an apply that is cut by a power loss leaves either the old set
+// or the new one. Two banks (blobs) and a small selector naming the bank in use; an apply writes the whole new set
+// into the other bank, reads it back and switches the selector last; the old bank stays. Before the first apply the
+// set is read from the per-key values of earlier images (the legacy keys, never written here).
+// Bank: magic, version, count, 2 spare bytes, generation, check (FNV-1a of everything but the check field), then per
+// credential its length (2 bytes, little endian; 0xFFFF = not set) and its bytes.
+constexpr size_t CRED_COUNT = sizeof(CRED_MAX) / sizeof(CRED_MAX[0]);
+constexpr uint32_t CRED_BANK_MAGIC = 0x4b4e4243u;  // "CBNK"
+constexpr uint8_t CRED_BANK_VERSION = 1;
+constexpr size_t CRED_BANK_HDR = 16;
+constexpr size_t cred_bytes_max_() {
+  size_t n = 0;
+  for (size_t k = 0; k < CRED_COUNT; k++) n += 2 + CRED_MAX[k];
+  return n;
+}
+constexpr size_t CRED_BANK_MAX = CRED_BANK_HDR + cred_bytes_max_();
+constexpr uint16_t CRED_ABSENT = 0xFFFF;
+struct CredView {
+  const char *p[CRED_COUNT]{};
+  uint16_t n[CRED_COUNT]{};
+  bool has(Cred c) const { return this->p[(int) c] != nullptr; }
+  // Copies a set value into out (terminated); false when it is not set, empty or does not fit.
+  bool get(Cred c, char *out, size_t cap) const {
+    int k = (int) c;
+    out[0] = '\0';
+    if (this->p[k] == nullptr || this->n[k] == 0 || this->n[k] >= cap) return false;
+    memcpy(out, this->p[k], this->n[k]);
+    out[this->n[k]] = '\0';
+    return true;
+  }
+};
+inline void put_u16_(uint8_t *b, uint16_t v) {
+  b[0] = (uint8_t) v;
+  b[1] = (uint8_t) (v >> 8);
+}
+inline void put_u32_(uint8_t *b, uint32_t v) {
+  for (int k = 0; k < 4; k++) b[k] = (uint8_t) (v >> (8 * k));
+}
+inline uint32_t get_u32_(const uint8_t *b) {
+  return (uint32_t) b[0] | (uint32_t) b[1] << 8 | (uint32_t) b[2] << 16 | (uint32_t) b[3] << 24;
+}
+inline uint32_t cred_bank_check(const uint8_t *b, size_t len) {
+  return fnv32(b + CRED_BANK_HDR, len - CRED_BANK_HDR, fnv32(b, 12)) ^ 0x43424e4bu;
+}
+inline void cred_bank_begin(uint8_t *b, uint32_t gen) {
+  put_u32_(b, CRED_BANK_MAGIC);
+  b[4] = CRED_BANK_VERSION;
+  b[5] = (uint8_t) CRED_COUNT;
+  b[6] = b[7] = 0;
+  put_u32_(b + 8, gen);
+}
+inline void cred_bank_finish(uint8_t *b, size_t len) { put_u32_(b + 12, cred_bank_check(b, len)); }
+// A whole, valid bank of exactly len bytes: the view points into b.
+inline bool cred_bank_parse(const uint8_t *b, size_t len, CredView &v, uint32_t &gen) {
+  v = CredView{};
+  if (len < CRED_BANK_HDR || len > CRED_BANK_MAX || get_u32_(b) != CRED_BANK_MAGIC || b[4] != CRED_BANK_VERSION ||
+      b[5] != CRED_COUNT || get_u32_(b + 12) != cred_bank_check(b, len)) {
+    return false;
+  }
+  size_t at = CRED_BANK_HDR;
+  for (size_t k = 0; k < CRED_COUNT; k++) {
+    if (len - at < 2) return false;
+    uint16_t n = (uint16_t) (b[at] | b[at + 1] << 8);
+    at += 2;
+    if (n == CRED_ABSENT) continue;
+    if (n > CRED_MAX[k] || len - at < n) return false;
+    v.p[k] = reinterpret_cast<const char *>(b + at);
+    v.n[k] = n;
+    at += n;
+  }
+  if (at != len) {
+    v = CredView{};
+    return false;
+  }
+  gen = get_u32_(b + 8);
+  return true;
+}
+// Selector: which bank is in use and its generation.
+constexpr uint8_t CRED_SEL_VERSION = 1;
+struct CredSel {
+  uint8_t version;
+  uint8_t bank;  // 0 or 1
+  uint16_t spare;
+  uint32_t gen;
+  uint32_t check;
+};
+inline uint32_t cred_sel_check(const CredSel &s) { return fnv32(&s, offsetof(CredSel, check)) ^ 0x43534c31u; }
+inline CredSel cred_sel_make(uint8_t bank, uint32_t gen) {
+  CredSel s{CRED_SEL_VERSION, bank, 0, gen, 0};
+  s.check = cred_sel_check(s);
+  return s;
+}
+inline bool cred_sel_ok(const CredSel &s) {
+  return s.version == CRED_SEL_VERSION && s.bank < 2 && s.spare == 0 && s.check == cred_sel_check(s);
+}
+// NVS entries a blob of `bytes` can take: index, the 32-byte data entries and one header per chunk, at most one chunk
+// per page of the partition (total_entries / 126).
+inline uint32_t nvs_blob_entries(uint32_t bytes, uint32_t total_entries) {
+  uint32_t data = (bytes + 31) / 32, pages = total_entries / 126;
+  if (pages < 1) pages = 1;
+  return 1 + data + (data < pages ? (data ? data : 1) : pages);
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Runtime calibration. One gain per signal (voltage, current, power; the energy pulses use the power gain)

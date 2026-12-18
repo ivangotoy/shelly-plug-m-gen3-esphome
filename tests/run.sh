@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host tests: test_logic.cpp (work/plug_logic.h and the shared glue includes, with the reproductions against
 # tests/old_logic.h and tests/old_overload.h), the further programs (glue_test.py, ops.py, import_cases.py,
-# plug-rules-test.yml), ext_glue.py (functions of plug_ext.h outside work/glue), landing_test.js (the LAN page), the dashboard queries through promtool (dashboard_check.py) and static checks of work/. One line per test, then "passed N failed M".
+# plug-rules-test.yml), ext_glue.py (functions of plug_ext.h outside work/glue), landing_test.js (the LAN page), trip_trace.cpp (the readings before a trip), provision_store.cpp (the credential banks), stack_report.py (the build's stack report, against synthetic frames), the dashboard queries through promtool (dashboard_check.py) and static checks of work/. One line per test, then "passed N failed M".
 # Exit 1 on any failed test, on a nonzero or missing child status, on a summary that does not match the lines, and on
 # a missing tool (g++, node, python3 with PyYAML, promtool or the prom/prometheus:v3.7.3 image).
 # Build output goes to a new directory under ${TMPDIR:-out}/plug-tests, removed at the end.
@@ -90,6 +90,19 @@ program test_logic "$S/test_logic"
 # A broken unit test binary stops here: the programs below include the same file.
 [ "$failed" -eq 0 ] || finish
 
+if g++ -std=c++17 -Wall -Wextra -Werror -I "$R/work" -o "$S/trip_trace" "$T/trip_trace.cpp" 2> "$S/trip_trace.build.log"; then
+  program trip_trace "$S/trip_trace"
+else
+  cat "$S/trip_trace.build.log"
+  check build_trip_trace 1
+fi
+if g++ -std=c++17 -Wall -Wextra -Werror -I "$R/work" -o "$S/provision_store" "$T/provision_store.cpp" \
+    2> "$S/provision_store.build.log"; then
+  program provision_store "$S/provision_store"
+else
+  cat "$S/provision_store.build.log"
+  check build_provision_store 1
+fi
 program glue_test python3 "$T/glue_test.py"
 program import_cases python3 "$T/import_cases.py"
 program ops python3 "$T/ops.py"
@@ -100,6 +113,7 @@ program ext_glue python3 "$T/ext_glue.py"
 program history_render node "$T/history_render.js"
 program landing node "$T/landing_test.js"
 program generated_gate python3 "$T/generated_gate.py"
+program stack_report python3 "$T/stack_report.py"
 "${PROMTOOL[@]}" test rules tests/plug-rules-test.yml > "$S/promtool.log" 2>&1
 rc=$?
 [ "$rc" -eq 0 ] || tail -15 "$S/promtool.log"

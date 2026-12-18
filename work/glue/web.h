@@ -1,4 +1,4 @@
-// Settings, state, nonce and confirm handler.
+// Settings, state, trip trace, nonce and confirm handler.
 // Part of plug_ext.h (namespace plugext), kept in its own file so the host tests compile the same code.
 // Only plug_ext.h includes it, with PLUG_GLUE_INSIDE defined; the copy ESPHome includes at file scope is empty.
 #ifdef PLUG_GLUE_INSIDE
@@ -7,7 +7,9 @@ class SettingsHandler : public AsyncWebHandler {
   bool canHandle(AsyncWebServerRequest *request) const override {
     char buf[AsyncWebServerRequest::URL_BUF_SIZE];
     auto url = request->url_to(buf);
-    if (request->method() == HTTP_GET) return url == "/settings.json" || url == "/state.json" || url == "/nonce";
+    if (request->method() == HTTP_GET) {
+      return url == "/settings.json" || url == "/state.json" || url == "/trip_trace" || url == "/nonce";
+    }
     if (request->method() == HTTP_POST) return url == "/settings" || url == "/confirm";
     return false;
   }
@@ -32,23 +34,48 @@ class SettingsHandler : public AsyncWebHandler {
     this->got_ += len;
   }
   void handleRequest(AsyncWebServerRequest *request) override {
-    char buf[AsyncWebServerRequest::URL_BUF_SIZE];
-    auto url = request->url_to(buf);
     std::string body;
     body.swap(this->body_);
     size_t got = this->got_, total = this->total_;
     bool bad = this->bad_;
     this->drop_();
-    bool had_body = bad || got != 0;
+    Route r;
+    route_(request, bad || got != 0, bad, got, total, r);
+    if (r.code != 0) {
+      request->send(r.code, "text/plain", r.msg);
+      return;
+    }
+    web_job_(request, r.job, r.job == 2 || r.job == 3 ? std::move(body) : std::string(), r.arg, r.from);
+  }
+
+ protected:
+  // What a request asks for: an answer (code and text) or a web job with its argument and source unit. Only this
+  // leaves route_(): the URL, query and header buffers live in its frame, which is gone before web_job_() waits for
+  // the loop and sends (noinline keeps them out of handleRequest's frame).
+  struct Route {
+    int code{0};
+    const char *msg{""};
+    int job{0};
+    uint64_t arg{0};
+    char from[24]{};
+  };
+  __attribute__((noinline)) static void route_(AsyncWebServerRequest *request, bool had_body, bool bad, size_t got,
+                                               size_t total, Route &r) {
+    char buf[AsyncWebServerRequest::URL_BUF_SIZE];
+    auto url = request->url_to(buf);
+    auto answer = [&r](int code, const char *msg) {
+      r.code = code;
+      r.msg = msg;
+    };
     // Exact arguments: every key once, nothing unknown, no escapes.
     const char *q = req_query_(request);
     char v[2][24];
-    if (url == "/settings.json" || url == "/state.json") {
+    if (url == "/settings.json" || url == "/state.json" || url == "/trip_trace") {
       if (had_body || !plogic::query_exact(q, nullptr, 0, v)) {
-        request->send(400, "text/plain", "no body and no arguments expected");
+        answer(400, "no body and no arguments expected");
         return;
       }
-      web_job_(request, url == "/settings.json" ? 1 : 6, std::string());
+      r.job = url == "/settings.json" ? 1 : url == "/state.json" ? 6 : 7;
     } else if (url == "/settings") {
       // apply=0[&from=UNIT] checks and answers a digest; apply=1&check=DIGEST[&from=UNIT] applies exactly what that
       // check showed. from= confirms a file of another unit.
@@ -68,46 +95,47 @@ class SettingsHandler : public AsyncWebHandler {
         chk = x + 1;
         from = three ? w[2] : "";
       }
-      strncpy(v[0], from, sizeof(v[0]) - 1);
-      v[0][sizeof(v[0]) - 1] = '\0';
+      strncpy(r.from, from, sizeof(r.from) - 1);
+      r.from[sizeof(r.from) - 1] = '\0';
       char ct[64];
       size_t cn = request->get_header_to("Content-Type", ct);
       bool json = cn != 0 && cn != SIZE_MAX && plogic::json_media(ct, cn);
       if (bad && total > 4096) {
-        request->send(413, "text/plain", "settings file larger than 4096 bytes");
+        answer(413, "settings file larger than 4096 bytes");
       } else if (!json) {
-        request->send(415, "text/plain", "settings file must be sent as Content-Type: application/json");
+        answer(415, "settings file must be sent as Content-Type: application/json");
       } else if (bad || got == 0 || got != total || got != request->contentLength()) {
-        request->send(400, "text/plain", "settings file missing or incomplete");
+        answer(400, "settings file missing or incomplete");
       } else if (!ap_ok) {
-        request->send(400, "text/plain", "expected apply=0[&from=UNIT] or apply=1&check=DIGEST[&from=UNIT]");
+        answer(400, "expected apply=0[&from=UNIT] or apply=1&check=DIGEST[&from=UNIT]");
       } else {
-        web_job_(request, chk ? 3 : 2, std::move(body), chk, v[0]);
+        r.job = chk ? 3 : 2;
+        r.arg = chk;
       }
     } else if (had_body) {
-      request->send(400, "text/plain", "no body expected");
+      answer(400, "no body expected");
     } else if (url == "/nonce") {
       // GET /nonce?action=on&rev=<revision shown>: only ON is confirmed through this path.
       static const char *const K[] = {"action", "rev"};
       bool ok = plogic::query_exact(q, K, 2, v) && strcmp(v[0], "on") == 0 && strlen(v[1]) <= 9;
       for (const char *c = v[1]; ok && *c; c++) ok = *c >= '0' && *c <= '9';
       if (!ok) {
-        request->send(400, "text/plain", "expected action=on&rev=<number>");
+        answer(400, "expected action=on&rev=<number>");
         return;
       }
-      web_job_(request, 4, std::string(), strtoul(v[1], nullptr, 10));
+      r.job = 4;
+      r.arg = strtoul(v[1], nullptr, 10);
     } else {
       static const char *const K[] = {"action", "nonce"};
       uint64_t n = 0;
       if (!plogic::query_exact(q, K, 2, v) || strcmp(v[0], "on") != 0 || !plogic::hex16(v[1], &n)) {
-        request->send(400, "text/plain", "expected action=on&nonce=<16 hex digits>");
+        answer(400, "expected action=on&nonce=<16 hex digits>");
         return;
       }
-      web_job_(request, 5, std::string(), n);
+      r.job = 5;
+      r.arg = n;
     }
   }
-
- protected:
   void drop_() {
     std::string().swap(this->body_);  // no capacity kept
     this->got_ = 0;

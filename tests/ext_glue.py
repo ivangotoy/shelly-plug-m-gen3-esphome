@@ -64,26 +64,7 @@ constexpr uint32_t HOPEN_BYTES = 4 + 3 * sizeof(Bucket);
 SchedCfg entities{};
 SchedCfg sched_from_entities_(){return entities;}
 void sched_state_update_(){p.sched_state="applied";}
-// The unit's NVS namespace: fail_len makes the length read of that key fail with an error other than "not found".
-using nvs_handle_t=int; using esp_err_t=int;
-enum {ESP_OK=0, ESP_FAIL=-1, ESP_ERR_NVS_NOT_FOUND=0x1102, ESP_ERR_NVS_INVALID_LENGTH=0x110c, NVS_READWRITE=1};
-static const char *const UNIT_NS="plugunit";
-std::map<std::string,std::string> nvs; std::string fail_len;
-int nvs_open(const char*,int,nvs_handle_t *h){*h=1; return ESP_OK;}
-void nvs_close(nvs_handle_t){}
-int nvs_commit(nvs_handle_t){return ESP_OK;}
-int nvs_erase_key(nvs_handle_t,const char *k){return nvs.erase(k)?ESP_OK:ESP_ERR_NVS_NOT_FOUND;}
-int nvs_set_str(nvs_handle_t,const char *k,const char *v){nvs[k]=v; return ESP_OK;}
-int nvs_get_str(nvs_handle_t,const char *k,char *v,size_t *n){
-  auto it=nvs.find(k);
-  if(it==nvs.end()) return ESP_ERR_NVS_NOT_FOUND;
-  if(!v && fail_len==k) return ESP_FAIL;
-  size_t need=it->second.size()+1;
-  if(v){if(*n<need) return ESP_ERR_NVS_INVALID_LENGTH; memcpy(v,it->second.c_str(),need);}
-  *n=need; return ESP_OK;
-}
-''' + fn("inline void apply_schedule()") + between("static const char *const PROV_KEYS", "inline bool prov_write_") + \
-    fn("inline bool prov_commit_staged_()") + fn("inline void save_checkpoint_()") + \
+''' + fn("inline void apply_schedule()") + fn("inline void save_checkpoint_()") + \
     fn("inline const char *maint_block_()", maint) + fn("inline bool cal_allowed_()") + \
     fn("inline void json_off_in_(") + r'''
 int passed=0, failed=0;
@@ -105,18 +86,6 @@ void schedule_failed_save(){
         !p.sched_cfg_pref.have && !p.sched_cfg_pref.disk.en1);
   p=Fixture{}; p.sched_cfg=sched(false); entities=sched(true); apply_schedule();
   check("schedule_saved", p.sched_cfg.en1 && p.sched_cfg_pref.disk.en1 && p.sched_state=="applied");
-}
-// apply_unit: a staged value that cannot be read (an error other than "not found") or is not valid writes nothing and
-// answers false; the staged values stay for another apply (the next boot drops them).
-void staged(){
-  nvs={{"web_user","old"},{"s_web_user","vnext"},{"s_web_pass","vsecret-pass"}}; fail_len="s_web_pass";
-  auto before=nvs;
-  check("staged_read_error", !prov_commit_staged_() && nvs==before);
-  fail_len="";
-  nvs={{"web_user","old"},{"s_web_user","vnext"},{"s_web_pass","vshort"}}; before=nvs;
-  check("staged_invalid", !prov_commit_staged_() && nvs==before);
-  nvs={{"web_user","old"},{"s_web_user","vnext"},{"ssh_pass","oldvalue"},{"s_ssh_pass","x"},{"s_gotify","x"}};
-  check("staged_valid", prov_commit_staged_() && nvs.size()==1 && nvs.at("web_user")=="next");
 }
 // Every checkpoint attempt has its own save number: totals of one failed attempt and Extra of another (each part
 // failed once) differ at boot ("checkpoint parts differ"); a complete save gives both the same number again.
@@ -212,7 +181,6 @@ int main(){
   load_while_off_priority();
   checkpoint_generation();
   schedule_failed_save();
-  staged();
   printf("passed %d failed %d\n", passed, failed);
   return failed ? 1 : 0;
 }
