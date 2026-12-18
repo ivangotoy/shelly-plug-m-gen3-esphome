@@ -1,5 +1,8 @@
 # Shelly Plug M Gen3 ESPHome firmware (S3PL-30110EU, ESP32-C3, BL0942)
 
+- Main repository: [git.digtvbg.com/ivangotoy/shelly-plug-m-gen3-esphome](https://git.digtvbg.com/ivangotoy/shelly-plug-m-gen3-esphome)
+- Read-only mirror: [github.com/ivangotoy/shelly-plug-m-gen3-esphome](https://github.com/ivangotoy/shelly-plug-m-gen3-esphome)
+
 Open-source ESPHome firmware that replaces Shelly OS on the **Shelly Plug M Gen3** (model **S3PL-30110EU**), converted over Wi-Fi
 without opening the plug. It runs fully local: no Shelly Cloud, no Home Assistant needed. One image for every plug, with per-unit
 keys and logins provisioned over the encrypted API; web page with login, Prometheus metrics, SSH console, power, current,
