@@ -273,7 +273,7 @@ with tempfile.TemporaryDirectory() as tmp:
     r, ups, gh = run("verify.sh", RELAY="1")
     cur = keep / "current"
     lg = json.loads((cur / "last-good.json").read_text()) if (cur / "last-good.json").exists() else {}
-    # Pass 3: promotion is a new generation selected by one rename of the link "current".
+    # Promotion is a new generation selected by one rename of the link "current".
     expect("verify_pass_promotes", r.returncode == 0 and not ups and cur.is_symlink() and lg.get("elf") == "cd" * 32 and
            lg.get("slot") == "app1" and (cur / "last-good.bin").read_bytes() == image(0xCD, True) and
            len(list((keep / "gen").iterdir())) == 1 and len(list((keep / "receipts").iterdir())) == 1)

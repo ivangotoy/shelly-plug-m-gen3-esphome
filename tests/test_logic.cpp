@@ -1967,7 +1967,7 @@ TEST(sched_next_event_and_first_use) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Pass 2 additions
+// More cases
 TEST(alerts_retry_after_and_unconfirmed) {
   AlertQueue q;
   q.push("t", "m", false, false, 0, 0);

@@ -152,7 +152,7 @@ int check_case(int k,bool apply=false,const char* unitname="plugmg3",const char*
 #endif
   std::string out;
   if(!apply) return settings_import_(body,false,out,from);
-  // Pass 3: an apply goes with the digest of its check.
+  // An apply goes with the digest of its check.
   int c=settings_import_(body,false,out,from);
   if(c!=200) return settings_import_(body,true,out,from,1);
   return settings_import_(body,true,out,from,(uint64_t)settings_check_digest_()+1);
@@ -185,7 +185,7 @@ TEST(import_apply_needs_relay_off){
   CHECK(settings_import_(body,true,out,"",(uint64_t)settings_check_digest_()+1)==409 && !night_mode.state);
   state.ctrl.cmd=false;
 }
-// Pass 3: an apply without the digest of its check, or after the current values changed, changes nothing;
+// An apply without the digest of its check, or after the current values changed, changes nothing;
 // a file of another unit needs from= with that unit.
 TEST(import_apply_needs_check){
   check_case(0);
