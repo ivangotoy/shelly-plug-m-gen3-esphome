@@ -1,0 +1,24 @@
+rule_files:
+  - ../deploy/prometheus/shelly-plug-rules.yml
+evaluation_interval: 1m
+tests:
+  - name: one_missing_of_two
+    interval: 1m
+    input_series:
+      - series: 'up{job="shelly-plug-m-gen3",instance="a",unit_id="a"}'
+        values: '1+0x20'
+      - series: 'up{job="shelly-plug-m-gen3",instance="b",unit_id="b"}'
+        values: '1 0+0x19'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",node="a",friendly_name="Shelly Plug M Gen3 A",name="Uptime"}'
+        values: '100+60x20'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",node="b",friendly_name="Shelly Plug M Gen3 B",name="Uptime"}'
+        values: '100 stale'
+    promql_expr_test:
+      - expr: 'count by(instance) (ALERTS{alertname="ShellyPlugNotScraped",alertstate="firing"})'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'count by(instance) (ALERTS{alertname="ShellyPlugNotScraped",alertstate="firing"})'
+        eval_time: 9m
+        exp_samples:
+          - labels: '{instance="b"}'
+            value: 1

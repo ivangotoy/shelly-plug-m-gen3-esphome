@@ -1,0 +1,1352 @@
+{
+  "title": "Shelly Plug M Gen3",
+  "uid": "shelly-plug-m-gen3",
+  "schemaVersion": 39,
+  "version": 4,
+  "editable": true,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "tags": [
+    "shelly",
+    "esphome"
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Data source"
+      },
+      {
+        "name": "unit",
+        "type": "query",
+        "label": "Unit",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": {
+          "query": "label_values(shelly_plug_expected{job=\"shelly-plug-m-gen3\"}, unit_id)",
+          "refId": "unit"
+        },
+        "definition": "label_values(shelly_plug_expected{job=\"shelly-plug-m-gen3\"}, unit_id)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Reachable",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Per expected unit (inventory shelly_plug_expected): scraped now (up) or not; a unit without a target shows MISSING.",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "DOWN",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "up",
+                  "color": "green"
+                },
+                "-1": {
+                  "text": "MISSING",
+                  "color": "red"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "legendFormat": "{{unit_id}}",
+          "expr": "max by (unit_id) (up{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\"}) or (max by (unit_id) (shelly_plug_expected{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\"}) * -1)"
+        }
+      ],
+      "id": 1,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Relay",
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "off"
+                },
+                "1": {
+                  "text": "on"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_switch_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Relay\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 2,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Trip latched",
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "no",
+                  "color": "green"
+                },
+                "1": {
+                  "text": "YES",
+                  "color": "red"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_binary_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Trip latched\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 3,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Commissioned",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "NO",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "yes",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_binary_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Commissioned\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 4,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Update check",
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "none"
+                },
+                "1": {
+                  "text": "running"
+                },
+                "2": {
+                  "text": "passed",
+                  "color": "green"
+                },
+                "3": {
+                  "text": "FAILED",
+                  "color": "red"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Update check state\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 5,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Load while off",
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "no",
+                  "color": "green"
+                },
+                "1": {
+                  "text": "YES",
+                  "color": "red"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_binary_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Load detected while off\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 6,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "NVS free entries",
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 32
+              },
+              {
+                "color": "green",
+                "value": 64
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"NVS free entries\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 7,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Storage fault",
+      "gridPos": {
+        "x": 4,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "no",
+                  "color": "green"
+                },
+                "1": {
+                  "text": "YES",
+                  "color": "red"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_binary_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Storage fault\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 8,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Scrape age",
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Seconds since the last successful scrape per unit.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "legendFormat": "{{unit_id}}",
+          "expr": "time() - max by (unit_id) (timestamp(esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Uptime\"}))"
+        }
+      ],
+      "id": 10,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Alerts waiting",
+      "gridPos": {
+        "x": 16,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Oldest alert age\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 11,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Checkpoint age",
+      "gridPos": {
+        "x": 20,
+        "y": 4,
+        "w": 4,
+        "h": 4
+      },
+      "description": "Current value per unit, only while the unit is scraped (up == 1); an offline or missing unit shows unknown.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "unknown",
+          "displayName": "${__field.labels.unit_id}",
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Checkpoint age\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 12,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Power",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "watt"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Power\"}",
+          "legendFormat": "{{unit_id}} power"
+        },
+        {
+          "refId": "B",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Learned load\"}",
+          "legendFormat": "{{unit_id}} learned load"
+        }
+      ],
+      "description": "Learned load: known only after three qualified runs since the last Relearn appliance.",
+      "id": 13,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Voltage",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Voltage\"}",
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 14,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Current",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "amp"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Current\"}",
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 15,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Temperature",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Temperature\"}",
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 16,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Energy today",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "kwatth"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Energy today\"}",
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 17,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Events (approximate increase per hour)",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Trip count\"}[1h])",
+          "legendFormat": "{{unit_id}} trip count"
+        },
+        {
+          "refId": "B",
+          "expr": "increase(esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Network lost count\"}[1h])",
+          "legendFormat": "{{unit_id}} network lost count"
+        },
+        {
+          "refId": "C",
+          "expr": "increase(esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Modem cycles\"}[1h])",
+          "legendFormat": "{{unit_id}} modem cycles"
+        },
+        {
+          "refId": "D",
+          "expr": "increase(esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Alerts dropped\"}[1h])",
+          "legendFormat": "{{unit_id}} alerts dropped"
+        }
+      ],
+      "description": "increase() extrapolates and treats a decrease as a reset: an approximate rate, not an exact event ledger.",
+      "id": 18,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Wi-Fi signal",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dBm"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Wi-Fi signal\"}",
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 19,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Sample ages",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Meter sample age\"}",
+          "legendFormat": "{{unit_id}} meter"
+        },
+        {
+          "refId": "B",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Temperature sample age\"}",
+          "legendFormat": "{{unit_id}} temperature"
+        }
+      ],
+      "id": 20,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Heap",
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Free heap\"}",
+          "legendFormat": "{{unit_id}} free"
+        },
+        {
+          "refId": "B",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Largest free block\"}",
+          "legendFormat": "{{unit_id}} largest block"
+        }
+      ],
+      "description": "Free heap and largest free block are sampled separately: do not subtract them.",
+      "id": 21,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Loop and stack",
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Longest loop\"}",
+          "legendFormat": "{{unit_id}} longest loop (ms)"
+        },
+        {
+          "refId": "B",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Lowest task stack\"}",
+          "legendFormat": "{{unit_id}} lowest task stack (B)"
+        }
+      ],
+      "id": 22,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "table",
+      "title": "Status texts",
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 24,
+        "h": 6
+      },
+      "description": "Text values of the scraped units (label value); only while the unit is scraped.",
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "instant": true,
+          "expr": "esphome_text_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Unit ID\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)"
+        },
+        {
+          "refId": "B",
+          "format": "table",
+          "instant": true,
+          "expr": "esphome_text_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Firmware build\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)"
+        },
+        {
+          "refId": "C",
+          "format": "table",
+          "instant": true,
+          "expr": "esphome_text_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Update check\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)"
+        },
+        {
+          "refId": "D",
+          "format": "table",
+          "instant": true,
+          "expr": "esphome_text_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Appliance health\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge"
+        },
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "unit_id": 0,
+              "name": 1,
+              "value": 2
+            },
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true,
+              "id": true,
+              "friendly_name": true,
+              "instance": true,
+              "job": true,
+              "node": true,
+              "area": true
+            }
+          }
+        }
+      ],
+      "id": 23,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Unpriced energy, net 15 min",
+      "description": "Change of Unpriced energy over the last 15 min. Above 0: new energy counted without a valid clock (no price), to be checked. Below 0: a counter discontinuity (reset). A reset inside the window can hide an increase; no value when the unit has no sample 15 min ago.",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 54
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3,
+          "unit": "kwatth",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0
+              },
+              {
+                "color": "orange",
+                "value": 0.0005
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Unpriced energy\"} - esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Unpriced energy\"} offset 15m) and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true
+        }
+      ],
+      "id": 33,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Unpriced energy",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 54
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3,
+          "unit": "kwatth"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Unpriced energy\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true
+        }
+      ],
+      "id": 32,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Cost today / month / total",
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 8,
+        "y": 54
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3,
+          "unit": "currencyEUR"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=~\"Cost today|Cost this month|Cost total\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "id": 24,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Price now",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 16,
+        "y": 54
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 5,
+          "unit": "EUR/kWh"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Price now\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true
+        }
+      ],
+      "id": 25,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Uptime",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 54
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Uptime\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true
+        }
+      ],
+      "id": 26,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Minimum closing margin, last minute",
+      "description": "The closing ceiling (the lower of \"Voltage limit high\" now and the relay's 240 V switching rating) minus the highest voltage sampled in the minute; minutes without samples are left out. Below 0: at least one sample was above the ceiling, a switch-on then would have been refused. High side only; it does not say that a switch-on was tried.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt",
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(clamp_max(esphome_number_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Voltage limit high\"}, 240) - on(job, instance, unit_id) esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Voltage max 1m\"}) and on(job, instance) (esphome_sensor_value{job=\"shelly-plug-m-gen3\",name=\"Voltage samples 1m\"} > 0) and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "legendFormat": "{{unit_id}}"
+        }
+      ],
+      "id": 34,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Voltage (reading, min and max per minute)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "volt"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=~\"Voltage|Voltage min 1m|Voltage max 1m\"}",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "id": 27,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Energy today and this month",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "kwatth"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=~\"Energy today|Energy this month\"}",
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "id": 28,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Temperature and current",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 66
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Temperature\"}",
+          "legendFormat": "Temperature C"
+        },
+        {
+          "refId": "B",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=\"Current\"}",
+          "legendFormat": "Current A"
+        }
+      ],
+      "id": 29,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Voltage sags / surges (total)",
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 0,
+        "y": 74
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=~\"Voltage sags|Voltage surges\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "id": 30,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Cut-offs",
+      "gridPos": {
+        "h": 4,
+        "w": 16,
+        "x": 8,
+        "y": 74
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "options": {
+                "0": {
+                  "color": "green",
+                  "text": "OK"
+                },
+                "1": {
+                  "color": "red",
+                  "text": "CUT OFF"
+                }
+              },
+              "type": "value"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "esphome_binary_sensor_value{job=\"shelly-plug-m-gen3\",unit_id=~\"$unit\",name=~\"Overload|Overheating|Overvoltage|Undervoltage|Meter fault\"} and on(job, instance) (up{job=\"shelly-plug-m-gen3\"} == 1)",
+          "instant": true,
+          "legendFormat": "{{name}}"
+        }
+      ],
+      "id": 31,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      }
+    }
+  ]
+}

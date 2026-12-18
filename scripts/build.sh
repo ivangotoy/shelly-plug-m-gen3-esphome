@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
-# Build the firmware: compiles work/plugm-full.yaml with ESPHome in Docker and packs it with free-shelly-ota.
-# Usage: scripts/build.sh [tag]
-# The package lands in free-shelly-ota's out/ folder. It contains your secrets in plain text: do not share it.
+# Build the ESPHome app image (one image for every unit) and freeze it: the bytes are copied out
+# of the build cache at once into out/firmware.ota.bin, and out/image.txt records "sha256 size elf". upload.sh and
+# verify.sh use exactly these bytes. Only the app image: no package, bootloader or partition table. Between the
+# compile and the copy, tests/generated_gate.py checks the upload gate in the generated source (a failure stops here).
+# Needs work/secrets.yaml (fleet values) only; no unit file, no jump host. Usage: scripts/build.sh
 set -eu
-R="$(cd "$(dirname "$0")/.." && pwd)"
-TOOL="${SHELLY_OTA_TOOL:-$R/../free-shelly-ota/ota.py}"
-IMG="${ESPHOME_IMAGE:-ghcr.io/esphome/esphome:2026.12.0}"
-TAG="${1:-$(date +%Y%m%d-%H%M%S)}"
-cd "$R"
-test -s work/secrets.yaml || { echo "work/secrets.yaml is missing (see work/secrets.yaml.example)"; exit 1; }
-test -f "$TOOL" || { echo "free-shelly-ota not found at $TOOL (set SHELLY_OTA_TOOL)"; exit 1; }
-python3 "$TOOL" build PlugMG3 --compile work/plugm-full.yaml --tag "$TAG" --image "$IMG"
+[ "$#" -eq 0 ] || { echo "usage: scripts/build.sh"; exit 2; }
+. "$(dirname "$0")/common.sh"
+test -s work/secrets.yaml && grep -q '^[a-z_]*:' work/secrets.yaml || { echo "work/secrets.yaml is missing or empty (see work/secrets.yaml.example)"; exit 1; }
+lock_run
+mkdir -p "$OUT"
+rm -f "$OUT/firmware.ota.bin" "$OUT/image.txt"
+docker run --rm -v "$R/work:/config" -v free-shelly-esphome-cache:/cache --user "$(id -u):$(id -g)" \
+  -e ESPHOME_DATA_DIR=/cache/data -e ESPHOME_ESP_IDF_PREFIX=/cache/idf -e HOME=/cache/home \
+  "$IMG" compile /config/plugm-full.yaml
+# The upload gate in the source just generated (tests/generated_gate.py): read only, no network, nothing printed but
+# the verdict.
+docker run --rm --pull never --network none --read-only \
+  --user "$(id -u):$(id -g)" --entrypoint python3 \
+  -v free-shelly-esphome-cache:/cache:ro -v "$R/tests:/t:ro" \
+  "$IMG" -IB /t/generated_gate.py /cache/data/build/plugmg3/src
+docker run --rm -v free-shelly-esphome-cache:/cache -v "$OUT:/out" --user "$(id -u):$(id -g)" --entrypoint cp \
+  "$IMG" /cache/data/build/plugmg3/build/firmware.ota.bin /out/firmware.ota.bin
+python3 -I scripts/plugcheck.py image "$OUT/firmware.ota.bin" > "$OUT/image.txt"
+read -r sha size elf < "$OUT/image.txt"
+rm -f "$OUT/receipt.json"
+receipt revision="$(git rev-parse HEAD 2>/dev/null || echo unknown)" image_sha256="$sha" image_bytes="$size" \
+  elf="$elf" esphome_image="$IMG" phase=built
+echo "built out/firmware.ota.bin: $size bytes, sha256 $sha, elf $elf"

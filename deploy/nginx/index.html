@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shelly Plug M Gen3</title>
+<style>
+  body { font-family: sans-serif; max-width: 480px; margin: 24px auto; padding: 0 16px; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid #ddd; }
+  .row span:last-child { text-align: right; }
+  .on { color: #15803d; font-weight: bold; }
+  .off { color: #b91c1c; font-weight: bold; }
+  button { font-size: 1.4em; padding: 12px 32px; margin-top: 20px; width: 100%; }
+  #msg { margin-top: 12px; min-height: 1.2em; }
+  #latched { margin-top: 20px; padding: 12px; border: 2px solid #b91c1c; display: none; }
+</style>
+<script src="/plug.js" defer></script>
+</head>
+<body>
+<h1 id="title">Shelly Plug M Gen3</h1>
+<div class="row"><span>Unit</span><span id="unit">...</span></div>
+<div class="row"><span>Relay</span><span id="relay">...</span></div>
+<div class="row"><span>Next OFF</span><span id="off">...</span></div>
+<div class="row"><span>Power</span><span id="power">...</span></div>
+<div class="row"><span>Voltage</span><span id="voltage">...</span></div>
+<div class="row"><span>Temperature</span><span id="temperature">...</span></div>
+<div class="row"><span>Active cut-off</span><span id="cutoff">...</span></div>
+<div class="row"><span>Block reason</span><span id="block">...</span></div>
+<div class="row"><span>Next eligible ON</span><span id="next">...</span></div>
+<div class="row"><span>Last request</span><span id="last">...</span></div>
+<div class="row"><span>Last run</span><span id="run">...</span></div>
+<div class="row"><span>Read</span><span id="age">...</span></div>
+<div id="latched">Trip latched. Check the load and the plug on site, then press "Reset trip" on the plug's own
+web page. This page does not switch on a latched plug.</div>
+<button id="on" hidden>On</button>
+<div id="msg"></div>
+</body>
+</html>

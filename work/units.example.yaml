@@ -1,0 +1,35 @@
+# One file per unit: copy to work/units/<node name>.yaml (mode 0600; work/units/ is never committed) and fill in.
+# scripts/upload.sh, verify.sh and provision.py read it through scripts/unitfile.py (a CI job can write it from
+# a secret such as UNIT_PLUGMG3). Strict: every key below once, values as quoted strings (no true/false or numbers),
+# no other key except the optional mac. Check it with: python3 -I scripts/unitfile.py check work/units/<name>.yaml
+# name: node name the unit answers with: plugmg3 for the plug that ran an earlier image, plugmg3-<last 6 hex digits
+# of the MAC> for a new unit ("Unit ID" on its page, or the hostname it asks DHCP for)
+name: "plugmg3"
+# api_key: 32-byte base64 key (openssl rand -base64 32), not all zero; the API and every upload are encrypted with it.
+# For the plug that ran an earlier image: its old api_key, so the first upload of this image is accepted.
+api_key: "<32-byte base64 key>"
+# web_username / web_password: HTTP Digest login of the page, /metrics, /state.json, /history, /settings and /nonce.
+# User name 1 to 31 characters without quotes, commas, colons, spaces or backslashes; password 8 to 63 characters (16
+# or more advised). After a change, update this unit's line in /etc/shelly-plug/units on the server and restart
+# shelly-plug-digest (deploy/nginx/shelly-plug-digest.service).
+web_username: "<web user name>"
+web_password: "<web password>"
+# ssh_username: [a-z0-9_-]; ssh_password: 8 to 63 characters, or "" for public keys only (not both empty)
+ssh_username: "admin"
+ssh_password: "<ssh console password>"
+# ssh_authorized_keys: public keys allowed to log in, one per line
+ssh_authorized_keys: |
+  <one ssh public key per line>
+# ssh_host_key: OpenSSH private host key of this unit (ssh-keygen -t ed25519 -N "" -f key). For the plug that ran an
+# earlier image: the old work/ssh_host_ed25519_key, so known_hosts stays valid. "" lets the plug make its own.
+ssh_host_key: |
+  -----BEGIN OPENSSH PRIVATE KEY-----
+  <key>
+  -----END OPENSSH PRIVATE KEY-----
+# ap_password: fallback access point of this unit, 8 to 63 characters
+ap_password: "<access point password>"
+# gotify_token: Gotify application token of this unit (sent in the X-Gotify-Key header)
+gotify_token: "<Gotify app token>"
+# mac: optional, the unit's full MAC in lower case (aa:bb:cc:dd:ee:ff). When set, provision.py, upload.sh (preflight)
+# and verify.sh refuse a plug with another MAC.
+# mac: "aa:bb:cc:dd:ee:ff"

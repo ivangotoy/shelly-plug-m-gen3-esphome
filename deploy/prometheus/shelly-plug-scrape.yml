@@ -1,0 +1,13 @@
+# Prometheus scrape job for the Shelly Plug M Gen3 units: one target per unit through the loopback
+# adapter of deploy/nginx/shelly-plug.vhost (127.0.0.1:8444/u/<unit>/metrics; the adapter logs in with the unit's
+# web login). Add this job under scrape_configs of prometheus.yml; per unit one target block with stable labels, and
+# the same unit in shelly_plug_expected of shelly-plug-rules.yml.
+- job_name: shelly-plug-m-gen3
+  scrape_interval: 30s
+  scrape_timeout: 15s
+  static_configs:
+    - targets: ["127.0.0.1:8444"]
+      labels:
+        __metrics_path__: /u/plugmg3/metrics
+        instance: plugmg3
+        unit_id: plugmg3

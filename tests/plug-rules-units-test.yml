@@ -1,0 +1,189 @@
+# Rules against two units: a unit removed from the scrape config, a required channel missing while the
+# unit is scraped (Power, or only Temperature), an incomplete scrape, an active cut-off by cause, the same
+# families of another job (never matched), the longest idle checkpoint interval against a stalled one, and a
+# failed checkpoint.
+rule_files:
+  - ../deploy/prometheus/shelly-plug-rules.yml
+  - ../deploy/prometheus/shelly-plug-inventory.yml
+evaluation_interval: 1m
+tests:
+  - name: target_removed_from_discovery
+    interval: 1m
+    input_series:
+      - series: 'up{job="shelly-plug-m-gen3",instance="plugmg3",unit_id="plugmg3"}'
+        values: '1 1 1 stale'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="plugmg3",unit_id="plugmg3",name="Uptime"}'
+        values: '100 160 220 stale'
+    promql_expr_test:
+      - expr: 'count by(unit_id) (ALERTS{alertname="ShellyPlugTargetMissing",alertstate="firing"})'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'count by(unit_id) (ALERTS{alertname="ShellyPlugTargetMissing",alertstate="firing"})'
+        eval_time: 20m
+        exp_samples:
+          - labels: '{unit_id="plugmg3"}'
+            value: 1
+
+  - name: power_channel_missing_and_cause
+    interval: 1m
+    input_series:
+      - series: 'up{job="shelly-plug-m-gen3",instance="a",unit_id="a"}'
+        values: '1+0x10'
+      - series: 'up{job="shelly-plug-m-gen3",instance="b",unit_id="b"}'
+        values: '1+0x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Uptime"}'
+        values: '100+60x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Uptime"}'
+        values: '100+60x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Power"}'
+        values: '5+0x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Voltage"}'
+        values: '230+0x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Current"}'
+        values: '1+0x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Temperature"}'
+        values: '40+0x10'
+      - series: 'esphome_binary_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Overheating"}'
+        values: '1+0x10'
+      - series: 'esphome_binary_sensor_value{job="other",instance="c",name="Overload"}'
+        values: '1+0x10'
+    promql_expr_test:
+      - expr: 'count by(instance) (ALERTS{alertname="ShellyPlugMeterStale",alertstate="firing"})'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{instance="b"}'
+            value: 1
+      - expr: 'count by(instance, name) (ALERTS{alertname="ShellyPlugCutoff",alertstate="firing"})'
+        eval_time: 1m
+        exp_samples:
+          - labels: '{instance="b",name="Overheating"}'
+            value: 1
+      - expr: 'count by(instance) (ALERTS{alertname="ShellyPlugNotScraped",alertstate="firing"})'
+        eval_time: 7m
+        exp_samples: []
+
+  # Every required channel counts: a unit that lost only its Temperature samples (failed flag gone with them) fires.
+  - name: missing_temperature
+    interval: 1m
+    input_series:
+      - series: 'up{job="shelly-plug-m-gen3",instance="a",unit_id="a"}'
+        values: '1+0x10'
+      - series: 'up{job="shelly-plug-m-gen3",instance="b",unit_id="b"}'
+        values: '1+0x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Uptime"}'
+        values: '100+60x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Uptime"}'
+        values: '100+60x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Power"}'
+        values: '5+0x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Voltage"}'
+        values: '230+0x10'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Current"}'
+        values: '1+0x10'
+    promql_expr_test:
+      - expr: 'count by(instance) (ALERTS{alertname="ShellyPlugMeterStale",alertstate="firing"})'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{instance="a"}'
+            value: 1
+          - labels: '{instance="b"}'
+            value: 1
+
+  # A scrape that answers but is cut off (no end marker, or the marker not 1) fires; a complete scrape and a target
+  # that is down (ShellyPlugNotScraped) do not.
+  - name: scrape_incomplete
+    interval: 1m
+    input_series:
+      - series: 'up{job="shelly-plug-m-gen3",instance="a",unit_id="a"}'
+        values: '1+0x10'
+      - series: 'up{job="shelly-plug-m-gen3",instance="b",unit_id="b"}'
+        values: '1+0x10'
+      - series: 'esphome_scrape_complete{job="shelly-plug-m-gen3",instance="b",unit_id="b"}'
+        values: '0+0x10'
+      - series: 'up{job="shelly-plug-m-gen3",instance="c",unit_id="c"}'
+        values: '1+0x10'
+      - series: 'esphome_scrape_complete{job="shelly-plug-m-gen3",instance="c",unit_id="c"}'
+        values: '1+0x10'
+      - series: 'up{job="shelly-plug-m-gen3",instance="d",unit_id="d"}'
+        values: '0+0x10'
+    promql_expr_test:
+      - expr: 'count by(instance) (ALERTS{alertname="ShellyPlugScrapeIncomplete",alertstate="firing"})'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'count by(instance) (ALERTS{alertname="ShellyPlugScrapeIncomplete",alertstate="firing"})'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{instance="a"}'
+            value: 1
+          - labels: '{instance="b"}'
+            value: 1
+
+  - name: lockout_only_in_separate_modem_mode
+    interval: 1m
+    input_series:
+      - series: 'esphome_binary_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Network lockout"}'
+        values: '1+0x5'
+      - series: 'esphome_select_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Network mode",value="Shared AP monitor"}'
+        values: '1+0x5'
+      - series: 'esphome_binary_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Network lockout"}'
+        values: '1+0x5'
+      - series: 'esphome_select_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Network mode",value="Separate modem"}'
+        values: '1+0x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ShellyPlugNetworkLockout
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: shelly-plug-m-gen3
+              instance: b
+              unit_id: b
+              name: Network lockout
+            exp_annotations:
+              summary: "b: network guard lockout: no more modem cycles until Reset network lockout"
+
+  # An idle unit saves its checkpoint after up to 1199 s (15 min of unsaved runtime, checked every 5 min): unit a
+  # saves at 1199 s and is never stale; unit b stops saving and fires after 1 min above 1200 s.
+  - name: idle_checkpoint_then_stalled_writes
+    interval: 1m
+    input_series:
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Checkpoint age"}'
+        values: '899 959 1019 1079 1139 1199 59 119 179'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Checkpoint age"}'
+        values: '899+60x8'
+    promql_expr_test:
+      - expr: 'count by(unit_id) (ALERTS{alertname="ShellyPlugCheckpointStale",alertstate="firing"})'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'count by(unit_id) (ALERTS{alertname="ShellyPlugCheckpointStale",alertstate="firing"})'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{unit_id="b"}'
+            value: 1
+
+  # "Checkpoint failed" for 1 min warns (unit a); one failed attempt that the next one repaired within the minute
+  # (unit b) and a healthy unit (c) stay quiet.
+  - name: checkpoint_failed
+    interval: 1m
+    input_series:
+      - series: 'esphome_binary_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Checkpoint failed"}'
+        values: '0 1 1 1 1 1 0 0'
+      - series: 'esphome_binary_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Checkpoint failed"}'
+        values: '0 1 0 0 0 0 0 0'
+      - series: 'esphome_binary_sensor_value{job="shelly-plug-m-gen3",instance="c",unit_id="c",name="Checkpoint failed"}'
+        values: '0+0x7'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ShellyPlugCheckpointFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: shelly-plug-m-gen3
+              instance: a
+              unit_id: a
+              name: Checkpoint failed
+            exp_annotations:
+              summary: "a: the last energy checkpoint is not in flash (written again at the next one)"
+      - eval_time: 7m
+        alertname: ShellyPlugCheckpointFailed
+        exp_alerts: []

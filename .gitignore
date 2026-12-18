@@ -2,6 +2,8 @@
 work/secrets.yaml
 work/ssh_host_ed25519_key
 work/ssh_host_ed25519_key.pub
+# per-unit files (unit key, logins, host key, tokens): never in git
+work/units/
 
 # build output and caches
 out/

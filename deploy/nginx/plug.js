@@ -1,0 +1,131 @@
+// Landing page of one unit (/u/<unit>/): one /state.json read per refresh, one read in flight at a time (a
+// poll waits for a slow answer), answers of reads started before a confirmation ignored and read again. The ON button asks the plug for a confirmation of the revision shown only when pressed; the plug
+// refuses it if anything changed (relay, latch, cut-off, timer, limits, decisions) and checks every gate again.
+"use strict";
+const unit = (location.pathname.match(/^\/u\/([a-z0-9][a-z0-9-]{0,30})\/$/) || [])[1];
+const base = "/u/" + unit + "/";
+const $ = (id) => document.getElementById(id);
+const msg = (t) => { $("msg").textContent = t; };
+const num = (v, d, u) => (typeof v === "number" ? v.toFixed(d) + " " + u : "unknown");
+function span(t) {  // seconds as "1 h 02 min 03 s", "4 min 10 s" or "10 s"
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+  const p2 = (x) => String(x).padStart(2, "0");
+  return h ? h + " h " + p2(m) + " min " + p2(s) + " s" : m ? m + " min " + s + " s" : s + " s";
+}
+// off_in_ms of the snapshot: the time left at the read ("Read" shows its age), 0 = due, null = no OFF armed.
+function offText(v) {
+  if (v === null) return "none";
+  if (typeof v !== "number") return "unknown";
+  if (v === 0) return "due now";
+  return "in " + span(Math.ceil(v / 1000)) + " (at the read)";
+}
+// last_run of the snapshot: the receipt of the last completed run since the plug's restart.
+function runText(r) {
+  if (r === null) return "none since the restart";
+  if (!r || typeof r.elapsed_s !== "number") return "unknown";
+  return span(r.elapsed_s) + ", " + r.kwh.toFixed(3) + " kWh, " + r.cost_eur.toFixed(3) + " EUR" +
+    (r.cost_partial ? " + " + r.unpriced_kwh.toFixed(3) + " kWh without price" : "") +
+    ", ended by " + r.end + " (#" + r.decision + ")" + (r.partial ? ", started before the restart" : "");
+}
+let shown = null;      // the snapshot on screen
+let readSeq = 0;       // newest read started
+let busy = false;      // a confirmation is in progress: no refresh
+let reading = false;   // a state read is in flight: a poll waits for it (a slow answer is not dropped)
+let readAt = 0;
+
+async function getJson(path) {
+  const r = await fetch(base + path, { cache: "no-store", credentials: "same-origin" });
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  return { ok: r.ok, status: r.status, j };
+}
+
+function render(s) {
+  const on = $("on");
+  if (!s || s.unit !== unit) {
+    shown = null;
+    on.hidden = true;
+    for (const id of ["relay", "off", "run", "power", "voltage", "temperature", "cutoff", "block", "next", "last"]) $(id).textContent = "unknown";
+    $("unit").textContent = s ? "WRONG UNIT " + s.unit : "unknown";
+    return;
+  }
+  shown = s;
+  $("unit").textContent = s.unit + " (boot " + s.boot + ", revision " + s.rev + ")";
+  $("relay").textContent = s.relay ? "ON" : "OFF";
+  $("relay").className = s.relay ? "on" : "off";
+  $("off").textContent = offText(s.off_in_ms);
+  $("run").textContent = runText(s.last_run);
+  $("power").textContent = num(s.power_w, 1, "W");
+  $("voltage").textContent = num(s.voltage_v, 1, "V");
+  $("temperature").textContent = num(s.temp_c, 1, "C");
+  $("cutoff").textContent = s.cutoff || "none";
+  $("block").textContent = s.block;
+  $("next").textContent = s.next_on;
+  $("last").textContent = s.last;
+  $("latched").style.display = s.latched ? "block" : "none";
+  on.hidden = !s.eligible || s.relay || s.latched || !!s.cutoff;
+}
+
+async function refresh() {
+  if (busy || reading) return;
+  reading = true;
+  const mine = ++readSeq;
+  try {
+    const r = await getJson("state.json");
+    if (mine !== readSeq || busy) return;  // an older answer, or a confirmation started meanwhile
+    if (!r.ok || !r.j) throw new Error("HTTP " + r.status);
+    readAt = Date.now();
+    render(r.j);
+  } catch (e) {
+    if (mine !== readSeq) return;
+    render(null);
+    msg("Plug not reachable: " + e.message);
+  } finally {
+    reading = false;
+    if (mine !== readSeq && !busy) refresh();  // a confirmation ended while this read was in flight: read again
+  }
+}
+
+function tickAge() {
+  $("age").textContent = readAt ? Math.round((Date.now() - readAt) / 1000) + " s ago" : "never";
+  if (readAt && Date.now() - readAt > 15000) { $("on").hidden = true; }
+}
+
+async function switchOn() {
+  if (busy || !shown) return;
+  busy = true;
+  readSeq++;  // answers of reads started before the click are ignored
+  const on = $("on");
+  on.disabled = true;
+  try {
+    msg("Asking the plug...");
+    const n = await getJson("nonce?action=on&rev=" + encodeURIComponent(shown.rev));
+    if (!n.ok || !n.j || !n.j.ok) {
+      msg("Refused: " + ((n.j && (n.j.reason || n.j.error)) || "HTTP " + n.status) + ". The page shows the current state again.");
+      return;
+    }
+    msg("Switching on...");
+    const r = await fetch(base + "confirm?action=on&nonce=" + encodeURIComponent(n.j.nonce),
+                          { method: "POST", cache: "no-store", credentials: "same-origin" });
+    let a = {};
+    try { a = await r.json(); } catch (e) {}
+    if (r.ok && a.ok) msg("Relay is on (decision #" + a.decision + ").");
+    else msg("Refused: " + (a.reason || a.error || "HTTP " + r.status));
+  } catch (e) {
+    msg("Failed: " + e.message);
+  } finally {
+    on.disabled = false;
+    busy = false;
+    refresh();
+  }
+}
+
+if (!unit) {
+  msg("No unit in the address: open the link of a plug alert.");
+} else {
+  $("title").textContent = "Shelly Plug M Gen3 " + unit;
+  $("on").addEventListener("click", switchOn);
+  refresh();
+  setInterval(refresh, 5000);
+  setInterval(tickAge, 1000);
+}

@@ -1,0 +1,11 @@
+# Inventory of the Shelly Plug M Gen3 units that must exist, independent of scraping: one record per
+# unit, the same unit_id as its scrape target (shelly-plug-scrape.yml). ShellyPlugTargetMissing fires for a unit
+# listed here that has no scrape target. Install next to shelly-plug-rules.yml (rule_files).
+groups:
+  - name: shelly-plug-inventory
+    rules:
+      - record: shelly_plug_expected
+        expr: vector(1)
+        labels:
+          job: shelly-plug-m-gen3
+          unit_id: plugmg3

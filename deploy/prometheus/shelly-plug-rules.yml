@@ -1,0 +1,232 @@
+# Prometheus rules for the Shelly Plug M Gen3 units. Install: copy to the Prometheus rules
+# directory, list it under rule_files, promtool check rules, reload. Scrape: deploy/prometheus/shelly-plug-scrape.yml
+# (job shelly-plug-m-gen3, one target per unit with the labels instance and unit_id). Every selector is scoped to
+# that job, every alert is per unit. The plug alerts by itself (Gotify); these rules cover what it cannot report.
+# The inventory of units that must exist, independent of scraping, is shelly-plug-inventory.yml (install it too).
+# Replaces the older MG3 rules on the server (MG3Restarted and the others): remove those when this file is in.
+groups:
+  - name: shelly-plug
+    rules:
+      # A unit that is scraped without success, or scraped with success but without its series.
+      - alert: ShellyPlugNotScraped
+        expr: >
+          (up{job="shelly-plug-m-gen3"} == 0)
+          or
+          ((up{job="shelly-plug-m-gen3"} == 1)
+           unless on(job, instance)
+           esphome_sensor_value{job="shelly-plug-m-gen3",name="Uptime"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: not scraped for 5 min (plug off, Wi-Fi, nginx adapter or login)"
+
+      # A unit that answers the scrape but sends a cut page: the end marker esphome_scrape_complete is missing or not
+      # 1 (a target that is down is ShellyPlugNotScraped).
+      - alert: ShellyPlugScrapeIncomplete
+        expr: >
+          (up{job="shelly-plug-m-gen3"} == 1)
+          unless on(job, instance)
+          (esphome_scrape_complete{job="shelly-plug-m-gen3"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: scrape incomplete for 5 min (page cut off before its end marker)"
+
+      # A unit of the inventory that has no scrape target at all (removed from the scrape config or discovery).
+      - alert: ShellyPlugTargetMissing
+        expr: >
+          (shelly_plug_expected{job="shelly-plug-m-gen3"} == 1)
+          unless on(unit_id)
+          max by (unit_id) (present_over_time(up{job="shelly-plug-m-gen3"}[10m]))
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.unit_id }}: expected unit has no scrape target"
+
+      - alert: ShellyPlugTripLatched
+        expr: esphome_binary_sensor_value{job="shelly-plug-m-gen3",name="Trip latched"} == 1
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: trip latched for 10 min; relay off until Reset trip (or the voltage auto recovery for a pure voltage trip, when on)"
+
+      # Active cut-off now, by cause (immediate).
+      - alert: ShellyPlugCutoff
+        expr: >
+          esphome_binary_sensor_value{job="shelly-plug-m-gen3",
+                                      name=~"Overload|Overheating|Overvoltage|Undervoltage|Meter fault"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $labels.name }} active"
+
+      # Trip count is a saved counter on the plug; increase() also counts across a restart.
+      - alert: ShellyPlugTrip
+        expr: increase(esphome_sensor_value{job="shelly-plug-m-gen3",name="Trip count"}[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: protection trip in the last 15 min (approximate count)"
+
+      - alert: ShellyPlugLoadWhileOff
+        expr: esphome_binary_sensor_value{job="shelly-plug-m-gen3",name="Load detected while off"} == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: load measured while the relay is commanded off"
+
+      - alert: ShellyPlugAlertsLost
+        expr: increase(esphome_sensor_value{job="shelly-plug-m-gen3",name="Alerts dropped"}[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: alerts dropped from the queue in the last hour"
+
+      - alert: ShellyPlugAlertsUnconfirmed
+        expr: increase(esphome_sensor_value{job="shelly-plug-m-gen3",name="Alerts unconfirmed"}[1h]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }}: Gotify accepted alerts without a message id (delivery not confirmed)"
+
+      # The oldest queued alert waits for 30 min: no delivery progress (Gotify not reachable, no token, no sender).
+      - alert: ShellyPlugAlertsStuck
+        expr: esphome_sensor_value{job="shelly-plug-m-gen3",name="Oldest alert age"} > 1800
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: an alert waits for {{ $value }} s (Gotify not reachable or no token)"
+
+      # Meter or temperature not usable, per unit: fault flag, sample ages over the trip ages (5 s meter, 15 s
+      # temperature), a failed required channel, or a required channel missing while the unit is scraped (all four of
+      # Power, Voltage, Current and Temperature by distinct name, so a duplicate series does not hide a missing one).
+      - alert: ShellyPlugMeterStale
+        expr: >
+          max by (job, instance) (
+            (esphome_binary_sensor_value{job="shelly-plug-m-gen3",name="Meter fault"} == 1)
+            or (esphome_sensor_value{job="shelly-plug-m-gen3",name="Meter sample age"} > 5)
+            or (esphome_sensor_value{job="shelly-plug-m-gen3",name="Temperature sample age"} > 15)
+            or (esphome_sensor_failed{job="shelly-plug-m-gen3",name=~"Power|Voltage|Current|Temperature"} == 1)
+            or ((up{job="shelly-plug-m-gen3"} == 1)
+                unless on(job, instance)
+                (count by (job, instance) (
+                   count by (job, instance, name) (
+                     esphome_sensor_value{job="shelly-plug-m-gen3",name=~"Power|Voltage|Current|Temperature"}
+                   )
+                 ) == 4))
+          )
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: meter or temperature readings not usable for 5 min"
+
+      # Restarts: Boot kind 2 is a crash, watchdog, brownout or unknown reset (not an update or a power-on).
+      - alert: ShellyPlugCrashRestart
+        expr: >
+          (esphome_sensor_value{job="shelly-plug-m-gen3",name="Boot kind"} == 2)
+          and on(job, instance)
+          (esphome_sensor_value{job="shelly-plug-m-gen3",name="Uptime"} < 3600)
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: restarted after a crash, watchdog, brownout or unknown reset in the last hour"
+
+      # Uptime decreases: a heuristic for repeated restarts of any kind (a restart between scrapes can be missed).
+      - alert: ShellyPlugRestarts
+        expr: resets(esphome_sensor_value{job="shelly-plug-m-gen3",name="Uptime"}[1h]) > 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: more than 2 restarts in an hour"
+
+      - alert: ShellyPlugUpdateCheckFailed
+        expr: esphome_sensor_value{job="shelly-plug-m-gen3",name="Update check state"} == 3
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: self-check after the last update failed (see Update check)"
+
+      - alert: ShellyPlugUpdateCheckStuck
+        expr: esphome_sensor_value{job="shelly-plug-m-gen3",name="Update check state"} == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: self-check still running 10 min after an update (deadline 5 min)"
+
+      - alert: ShellyPlugNotCommissioned
+        expr: esphome_binary_sensor_value{job="shelly-plug-m-gen3",name="Commissioned"} == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: not provisioned (no unit key or web login): every ON is refused"
+
+      - alert: ShellyPlugNvsLow
+        expr: esphome_sensor_value{job="shelly-plug-m-gen3",name="NVS free entries"} < 64
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: NVS almost full ({{ $value }} free entries; history writes stop below 32)"
+
+      - alert: ShellyPlugNvsReserve
+        expr: esphome_sensor_value{job="shelly-plug-m-gen3",name="NVS free entries"} < 32
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: NVS reserve reached ({{ $value }} free entries): history writes stopped"
+
+      - alert: ShellyPlugStorageFault
+        expr: esphome_binary_sensor_value{job="shelly-plug-m-gen3",name="Storage fault"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: the relay record is not saved (retrying); see Block reason"
+
+      # An idle unit saves after up to 1199 s (15 min of unsaved runtime, checked every 5 min): above 1200 s for 1 min.
+      - alert: ShellyPlugCheckpointStale
+        expr: esphome_sensor_value{job="shelly-plug-m-gen3",name="Checkpoint age"} > 1200
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: no energy checkpoint in flash for {{ $value }} s (idle checkpoints may take 20 min)"
+
+      - alert: ShellyPlugCheckpointFailed
+        expr: esphome_binary_sensor_value{job="shelly-plug-m-gen3",name="Checkpoint failed"} == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: the last energy checkpoint is not in flash (written again at the next one)"
+
+      - alert: ShellyPlugNetworkLost
+        expr: increase(esphome_sensor_value{job="shelly-plug-m-gen3",name="Network lost count"}[1h]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }}: network lost in the last hour"
+
+      - alert: ShellyPlugModemCycled
+        expr: increase(esphome_sensor_value{job="shelly-plug-m-gen3",name="Modem cycles"}[1h]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }}: modem power cycled in the last hour"
+
+      - alert: ShellyPlugNetworkLockout
+        expr: >
+          esphome_binary_sensor_value{job="shelly-plug-m-gen3",name="Network lockout"} == 1
+          and on(instance)
+          esphome_select_value{job="shelly-plug-m-gen3",name="Network mode",value="Separate modem"} == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: network guard lockout: no more modem cycles until Reset network lockout"

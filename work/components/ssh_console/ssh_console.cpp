@@ -1,5 +1,7 @@
 #include "ssh_console.h"
 
+#include <new>
+
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
+#include "nvs.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -37,7 +40,7 @@ static const size_t MAX_LINE_LEN = 256;
 
 const SSHConsole::ConsoleCommand SSHConsole::COMMANDS_[] = {
     {"help", "List the console commands", &SSHConsole::cmd_help},
-    {"status", "Relay state, voltage, current, power, NTC voltage, uptime, free heap", &SSHConsole::cmd_status},
+    {"status", "Relay state, voltage, current, power, NTC voltage, uptime, free heap, status texts", &SSHConsole::cmd_status},
     {"relay", "relay on|off|toggle", &SSHConsole::cmd_relay},
     {"led", "led on|off|toggle", &SSHConsole::cmd_led},
     {"heap", "Free and minimum free heap", &SSHConsole::cmd_heap},
@@ -67,6 +70,10 @@ void SSHConsole::setup() {
       ESP_LOGE(TAG, "registering '%s' failed: %s", command.name, esp_err_to_name(err));
     }
   }
+  this->console_ready_ = true;
+  for (size_t i = 0; i < this->read_n_; i++) {
+    this->register_read_(this->read_cmds_[i]);
+  }
 
   this->server_cb_.userdata = this;
   this->server_cb_.auth_none_function = &SSHConsole::auth_none_cb;
@@ -87,15 +94,98 @@ void SSHConsole::setup() {
 }
 
 void SSHConsole::loop() {
-  if (this->restart_requested_.exchange(false)) {
-    App.safe_reboot();
+  // Restart: the answer first ("restarting" or the refusal), the restart 300 ms later, asked again then (a storage
+  // fault that came in between still refuses it, logged).
+  if (this->restart_due_ && millis() - this->restart_at_ >= 300) {
+    this->restart_due_ = false;
+    this->restart_request_(true);
   }
+  // Console commands, in the main loop.
+  bool handled = false;
+  if (this->restart_requested_.exchange(false)) {
+    const char *why = this->restart_request_ ? this->restart_request_(false) : "not available";
+    this->restart_why_.store(why);
+    if (why == nullptr) {
+      this->restart_due_ = true;
+      this->restart_at_ = millis();
+    }
+    handled = true;
+  }
+  if (this->relay_stop_.exchange(0) != 0) {
+    this->relay_start_.store(0);
+    if (this->relay_request_) this->relay_ok_.store(this->relay_request_(0, 0));
+    handled = true;
+  } else if (uint8_t s = this->relay_start_.exchange(0)) {
+    // The age lets the controller refuse a start older than the last OFF (a stop always wins).
+    if (this->relay_request_) {
+      this->relay_ok_.store(this->relay_request_(s == 2 ? 2 : 1, millis() - this->relay_start_ms_.load()));
+    }
+    handled = true;
+  }
+  if (uint8_t l = this->led_cmd_.exchange(0)) {
+    bool on = l == 3 ? !this->led_->remote_values.is_on() : l == 2;
+    this->led_->make_call().set_state(on).perform();
+    handled = true;
+  }
+  if (handled) {
+    this->status_ms_ = 0;  // a new snapshot now
+    this->snapshot_();
+    this->done_.fetch_add(1);
+  }
+  if (millis() - this->status_ms_ >= 1000) this->snapshot_();
+}
+
+// The status in one text, built in the main loop (entity states belong to it). A line that does not fit is left
+// out whole.
+void SSHConsole::snapshot_() {
+  this->status_ms_ = millis();
+  this->relay_on_.store(this->relay_->state);
+  this->led_on_.store(this->led_->remote_values.is_on());
+  char buf[sizeof(this->status_buf_)];
+  size_t len = 0;
+  auto add = [&](const char *fmt, auto... args) {
+    int n = snprintf(buf + len, sizeof(buf) - len, fmt, args...);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof(buf) - len) {
+      buf[len] = '\0';
+      return false;
+    }
+    len += static_cast<size_t>(n);
+    return true;
+  };
+  buf[0] = '\0';
+  add("relay:     %s\r\n", this->relay_->state ? "on" : "off");
+  add("voltage:   %.1f V\r\n", this->voltage_->state);
+  add("current:   %.3f A\r\n", this->current_->state);
+  add("power:     %.1f W\r\n", this->power_->state);
+  add("temp:      %.1f C\r\n", this->ntc_->state);
+  add("uptime:    %u s\r\n", static_cast<unsigned>(millis() / 1000));
+  add("free heap: %u bytes\r\n", static_cast<unsigned>(esp_get_free_heap_size()));
+#ifdef USE_TEXT_SENSOR
+  for (auto *text : this->status_texts_) {
+    char name[ENTITY_NAME_BUF_SIZE];
+    text->write_name_to(name, sizeof(name));
+    if (!add("%s: %s\r\n", name, text->get_state().c_str())) break;
+  }
+#endif
+  LockGuard guard(this->status_mu_);
+  memcpy(this->status_buf_, buf, len + 1);
+}
+
+// Waits up to 2 s for the main loop to handle the command given after done_ was before.
+bool SSHConsole::wait_done_(uint32_t before) {
+  uint32_t start = millis();
+  while (this->done_.load() == before) {
+    if (millis() - start > 2000) return false;
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  return true;
 }
 
 void SSHConsole::dump_config() {
   ESP_LOGCONFIG(TAG, "SSH console:");
   ESP_LOGCONFIG(TAG, "  Port: %u", SSH_PORT);
-  ESP_LOGCONFIG(TAG, "  Username: %s", this->username_.c_str());
+  ESP_LOGCONFIG(TAG, "  Username: %s", this->username_.empty() ? "(none: no login)" : this->username_.c_str());
+  ESP_LOGCONFIG(TAG, "  Password login: %s", this->password_.empty() ? "off" : "on");
   ESP_LOGCONFIG(TAG, "  Task stack: %u bytes, priority %u", static_cast<unsigned>(SSH_TASK_STACK_SIZE),
                 static_cast<unsigned>(SSH_TASK_PRIORITY));
 }
@@ -115,6 +205,12 @@ void SSHConsole::run_() {
   ssh_bind bind = ssh_bind_new();
   if (bind == nullptr) {
     ESP_LOGE(TAG, "ssh_bind_new failed");
+    return;
+  }
+
+  if (this->host_key_.empty() && !this->load_or_make_host_key_()) {
+    ESP_LOGE(TAG, "no host key");
+    ssh_bind_free(bind);
     return;
   }
 
@@ -157,6 +253,9 @@ void SSHConsole::handle_session_(ssh_session session) {
   this->authenticated_ = false;
   this->channel_ = nullptr;
 
+  // A client that stops reading ends a blocked write after 30 s (libssh blocking calls use this timeout).
+  long timeout_s = 30;
+  ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout_s);
   ssh_set_server_callbacks(session, &this->server_cb_);
   if (ssh_handle_key_exchange(session) == SSH_ERROR) {
     ESP_LOGW(TAG, "key exchange failed: %s", ssh_get_error(session));
@@ -173,13 +272,12 @@ void SSHConsole::handle_session_(ssh_session session) {
     return;
   }
 
-  uint32_t waited = 0;
+  uint32_t started = millis();  // The real elapsed time, also when a poll returns early
   while (!this->authenticated_ || this->channel_ == nullptr) {
     if (ssh_event_dopoll(event, AUTH_POLL_MS) == SSH_ERROR) {
       break;
     }
-    waited += AUTH_POLL_MS;
-    if (waited >= AUTH_TIMEOUT_MS) {
+    if (millis() - started >= AUTH_TIMEOUT_MS) {
       ESP_LOGW(TAG, "no shell within %u ms", static_cast<unsigned>(AUTH_TIMEOUT_MS));
       break;
     }
@@ -272,11 +370,20 @@ void SSHConsole::run_line_(char *line) {
   }
 }
 
+// All bytes or false: a short write continues with the rest; an error or no progress ends it.
 bool SSHConsole::write_(const char *data, size_t len) {
   if (this->channel_ == nullptr) {
     return false;
   }
-  return ssh_channel_write(this->channel_, data, len) != SSH_ERROR;
+  while (len > 0) {
+    int n = ssh_channel_write(this->channel_, data, len);
+    if (n == SSH_ERROR || n <= 0) {
+      return false;
+    }
+    data += n;
+    len -= static_cast<size_t>(n);
+  }
+  return true;
 }
 
 void SSHConsole::printf_(const char *fmt, ...) {
@@ -294,6 +401,52 @@ void SSHConsole::printf_(const char *fmt, ...) {
   this->write_(buf, static_cast<size_t>(len));
 }
 
+// Host key without a configured one: the one kept in NVS, or a new Ed25519 key, saved there (runs in the SSH task).
+bool SSHConsole::load_or_make_host_key_() {
+  nvs_handle_t h;
+  if (nvs_open("ssh_console", NVS_READWRITE, &h) != ESP_OK) {
+    return false;
+  }
+  size_t len = 0;
+  esp_err_t got = nvs_get_str(h, "host_key", nullptr, &len);
+  if (got == ESP_OK && len > 1) {
+    this->host_key_.resize(len);
+    if (nvs_get_str(h, "host_key", &this->host_key_[0], &len) == ESP_OK) {
+      this->host_key_.resize(len - 1);
+      nvs_close(h);
+      return true;
+    }
+    this->host_key_.clear();
+  }
+  // Only a key that is not there is made new. A key that is there but cannot be read keeps SSH off (a new
+  // identity would look like a different host to every client).
+  if (got != ESP_ERR_NVS_NOT_FOUND) {
+    ESP_LOGE(TAG, "saved host key not readable: SSH stays off");
+    nvs_close(h);
+    return false;
+  }
+  ssh_key key = nullptr;
+  char *b64 = nullptr;
+  bool ok = ssh_pki_generate_key(SSH_KEYTYPE_ED25519, nullptr, &key) == SSH_OK &&
+            ssh_pki_export_privkey_base64(key, nullptr, nullptr, nullptr, &b64) == SSH_OK && b64 != nullptr;
+  if (ok) {
+    ok = nvs_set_str(h, "host_key", b64) == ESP_OK && nvs_commit(h) == ESP_OK;
+    if (ok) {
+      this->host_key_ = b64;
+      ESP_LOGI(TAG, "new Ed25519 host key generated and saved");
+    } else {
+      ESP_LOGE(TAG, "new host key not saved: SSH stays off");
+    }
+  }
+  if (b64 != nullptr) {
+    memset(b64, 0, strlen(b64));
+    ssh_string_free_char(b64);
+  }
+  ssh_key_free(key);
+  nvs_close(h);
+  return ok;
+}
+
 int SSHConsole::auth_none_cb(ssh_session session, const char *user, void *userdata) {
   ssh_set_auth_methods(session, SSH_AUTH_METHOD_PASSWORD | SSH_AUTH_METHOD_PUBLICKEY);
   return SSH_AUTH_DENIED;
@@ -304,8 +457,16 @@ int SSHConsole::auth_password_cb(ssh_session session, const char *user, const ch
   if (user == nullptr || password == nullptr) {
     return SSH_AUTH_DENIED;
   }
-  if (strcmp(user, console->username_.c_str()) != 0 || strcmp(password, console->password_.c_str()) != 0) {
-    ESP_LOGW(TAG, "password auth refused for user '%s'", user);
+  if (console->username_.empty() || console->password_.empty() || strcmp(user, console->username_.c_str()) != 0 ||
+      strcmp(password, console->password_.c_str()) != 0) {
+    // The name is the client's, before any check: only printable ASCII reaches the log, at most 32 characters.
+    char shown[33];
+    size_t k = 0;
+    for (; user[k] != '\0' && k < sizeof(shown) - 1; k++) {
+      shown[k] = user[k] >= 0x20 && user[k] < 0x7f ? user[k] : '?';
+    }
+    shown[k] = '\0';
+    ESP_LOGW(TAG, "password auth refused for user '%s'%s", shown, user[k] != '\0' ? " (cut)" : "");
     return SSH_AUTH_DENIED;
   }
   console->authenticated_ = true;
@@ -316,7 +477,8 @@ int SSHConsole::auth_password_cb(ssh_session session, const char *user, const ch
 int SSHConsole::auth_pubkey_cb(ssh_session session, const char *user, ssh_key pubkey, char signature_state,
                                void *userdata) {
   auto *console = static_cast<SSHConsole *>(userdata);
-  if (user == nullptr || pubkey == nullptr || strcmp(user, console->username_.c_str()) != 0) {
+  if (user == nullptr || pubkey == nullptr || console->username_.empty() ||
+      strcmp(user, console->username_.c_str()) != 0) {
     return SSH_AUTH_DENIED;
   }
   if (!console->key_authorized_(pubkey)) {
@@ -408,58 +570,102 @@ int SSHConsole::cmd_help(void *context, int argc, char **argv) {
   for (const auto &command : COMMANDS_) {
     console->printf_("%-8s %s\r\n", command.name, command.help);
   }
+  for (size_t i = 0; i < console->read_n_; i++) {
+    console->printf_("%-8s %s\r\n", console->read_cmds_[i].name, console->read_cmds_[i].help);
+  }
+  return 0;
+}
+
+void SSHConsole::add_read_command(const char *name, const char *help, ReadCommand fn) {
+  if (this->read_n_ >= MAX_READ_COMMANDS) {
+    ESP_LOGE(TAG, "too many read commands, '%s' not added", name);
+    return;
+  }
+  ReadEntry &e = this->read_cmds_[this->read_n_++];
+  e = ReadEntry{name, help, fn, this};
+  if (this->console_ready_) {
+    this->register_read_(e);
+  }
+}
+
+void SSHConsole::register_read_(ReadEntry &e) {
+  esp_console_cmd_t console_cmd{};
+  console_cmd.command = e.name;
+  console_cmd.help = e.help;
+  console_cmd.func_w_context = &SSHConsole::cmd_read_;
+  console_cmd.context = &e;
+  esp_err_t err = esp_console_cmd_register(&console_cmd);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "registering '%s' failed: %s", e.name, esp_err_to_name(err));
+  }
+}
+
+int SSHConsole::cmd_read_(void *context, int argc, char **argv) {
+  auto *e = static_cast<ReadEntry *>(context);
+  e->fn(e->console);
   return 0;
 }
 
 int SSHConsole::cmd_status(void *context, int argc, char **argv) {
   auto *console = static_cast<SSHConsole *>(context);
-  console->printf_("relay:     %s\r\n", console->relay_->state ? "on" : "off");
-  console->printf_("voltage:   %.1f V\r\n", console->voltage_->state);
-  console->printf_("current:   %.3f A\r\n", console->current_->state);
-  console->printf_("power:     %.1f W\r\n", console->power_->state);
-  console->printf_("temp:      %.1f C\r\n", console->ntc_->state);
-  console->printf_("uptime:    %u s\r\n", static_cast<unsigned>(millis() / 1000));
-  console->printf_("free heap: %u bytes\r\n", static_cast<unsigned>(esp_get_free_heap_size()));
+  char buf[sizeof(console->status_buf_)];
+  {
+    LockGuard guard(console->status_mu_);
+    memcpy(buf, console->status_buf_, sizeof(buf));
+  }
+  buf[sizeof(buf) - 1] = '\0';
+  console->write_(buf);
   return 0;
 }
 
+// The command goes to the main loop, which decides and switches; the answer is the state after it.
 int SSHConsole::cmd_relay(void *context, int argc, char **argv) {
   auto *console = static_cast<SSHConsole *>(context);
-  if (argc < 2) {
-    console->write_("usage: relay on|off|toggle\r\n");
-    return 1;
-  }
-  if (strcmp(argv[1], "on") == 0) {
-    console->relay_->turn_on();
-  } else if (strcmp(argv[1], "off") == 0) {
-    console->relay_->turn_off();
-  } else if (strcmp(argv[1], "toggle") == 0) {
-    console->relay_->toggle();
+  const char *a = argc >= 2 ? argv[1] : "";
+  uint32_t before = console->done_.load();
+  if (strcmp(a, "off") == 0) {
+    console->relay_start_.store(0);
+    console->relay_stop_.store(1);
+  } else if (strcmp(a, "on") == 0 || strcmp(a, "toggle") == 0) {
+    if (console->relay_stop_.load() != 0) {
+      console->write_("refused: an OFF is still waiting\r\n");
+      return 1;
+    }
+    console->relay_start_ms_.store(millis());
+    console->relay_start_.store(strcmp(a, "on") == 0 ? 1 : 2);
   } else {
     console->write_("usage: relay on|off|toggle\r\n");
     return 1;
   }
-  console->printf_("relay: %s\r\n", console->relay_->state ? "on" : "off");
+  if (!console->wait_done_(before)) {
+    // An unclaimed start is withdrawn (never left to run later); an OFF stays and is done by the loop.
+    if (console->relay_start_.exchange(0) != 0) {
+      console->write_("relay: not taken by the main loop in 2 s, start withdrawn\r\n");
+    } else {
+      console->write_("relay: request waiting for the main loop\r\n");
+    }
+    return 1;
+  }
+  console->printf_("relay: %s%s\r\n", console->relay_on_.load() ? "on" : "off",
+                   console->relay_ok_.load() ? "" : " (refused)");
   return 0;
 }
 
 int SSHConsole::cmd_led(void *context, int argc, char **argv) {
   auto *console = static_cast<SSHConsole *>(context);
-  if (argc < 2) {
+  const char *a = argc >= 2 ? argv[1] : "";
+  uint8_t cmd = strcmp(a, "off") == 0 ? 1 : strcmp(a, "on") == 0 ? 2 : strcmp(a, "toggle") == 0 ? 3 : 0;
+  if (cmd == 0) {
     console->write_("usage: led on|off|toggle\r\n");
     return 1;
   }
-  if (strcmp(argv[1], "on") == 0) {
-    console->led_->make_call().set_state(true).perform();
-  } else if (strcmp(argv[1], "off") == 0) {
-    console->led_->make_call().set_state(false).perform();
-  } else if (strcmp(argv[1], "toggle") == 0) {
-    console->led_->make_call().set_state(!console->led_->remote_values.is_on()).perform();
-  } else {
-    console->write_("usage: led on|off|toggle\r\n");
+  uint32_t before = console->done_.load();
+  console->led_cmd_.store(cmd);
+  if (!console->wait_done_(before)) {
+    console->write_("led: request waiting for the main loop\r\n");
     return 1;
   }
-  console->printf_("led: %s\r\n", console->led_->remote_values.is_on() ? "on" : "off");
+  console->printf_("led: %s\r\n", console->led_on_.load() ? "on" : "off");
   return 0;
 }
 
@@ -470,28 +676,48 @@ int SSHConsole::cmd_heap(void *context, int argc, char **argv) {
   return 0;
 }
 
+// A fixed table of task records, one checked row at a time; busy when there are more tasks.
 int SSHConsole::cmd_tasks(void *context, int argc, char **argv) {
   auto *console = static_cast<SSHConsole *>(context);
-  char buf[1536];
-  vTaskList(buf);
-  const char *cursor = buf;
-  while (*cursor != '\0') {
-    const char *newline = strchr(cursor, '\n');
-    size_t len = (newline != nullptr) ? static_cast<size_t>(newline - cursor) : strlen(cursor);
-    console->write_(cursor, len);
-    console->write_("\r\n");
-    if (newline == nullptr) {
-      break;
-    }
-    cursor = newline + 1;
+  static constexpr UBaseType_t MAX_TASKS = 24;
+  TaskStatus_t *st = new (std::nothrow) TaskStatus_t[MAX_TASKS];
+  if (st == nullptr) {
+    console->write_("busy: no memory\r\n");
+    return 1;
   }
+  UBaseType_t n = uxTaskGetNumberOfTasks() <= MAX_TASKS ? uxTaskGetSystemState(st, MAX_TASKS, nullptr) : 0;
+  if (n == 0) {
+    console->printf_("busy: more than %u tasks\r\n", static_cast<unsigned>(MAX_TASKS));
+  } else {
+    console->write_("name             state prio min free stack (bytes)\r\n");
+    static const char STATES[] = "RRBSDI";
+    for (UBaseType_t k = 0; k < n; k++) {
+      int s = static_cast<int>(st[k].eCurrentState);
+      console->printf_("%-16.16s %c     %2u   %u\r\n", st[k].pcTaskName, s >= 0 && s < 6 ? STATES[s] : '?',
+                       static_cast<unsigned>(st[k].uxCurrentPriority),
+                       static_cast<unsigned>(st[k].usStackHighWaterMark));
+    }
+  }
+  delete[] st;
   return 0;
 }
 
 int SSHConsole::cmd_restart(void *context, int argc, char **argv) {
   auto *console = static_cast<SSHConsole *>(context);
-  console->write_("restarting\r\n");
+  uint32_t before = console->done_.load();
   console->restart_requested_ = true;
+  if (!console->wait_done_(before)) {
+    // Not taken: withdrawn, never left to restart later.
+    console->restart_requested_ = false;
+    console->write_("restart: not taken by the main loop in 2 s, withdrawn\r\n");
+    return 1;
+  }
+  const char *why = console->restart_why_.load();
+  if (why != nullptr) {
+    console->printf_("restart refused: %s\r\n", why);
+    return 1;
+  }
+  console->write_("restarting\r\n");
   return 0;
 }
 

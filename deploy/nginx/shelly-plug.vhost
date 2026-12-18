@@ -1,0 +1,110 @@
+# Shelly Plug M Gen3 on the server: the LAN landing page per unit (target of the plug's Gotify alert links,
+# gotify_action_url + "u/<unit>/") over HTTPS with an owner login, and a loopback-only scrape adapter for Prometheus.
+# Install: this file to /etc/nginx/sites-enabled/shelly-plug.vhost, index.html and plug.js to /var/www/shelly-plug/,
+# the TLS certificate and key to /etc/nginx/ssl/shelly-plug.{crt,key}, the owner login to /etc/nginx/shelly-plug.htpasswd,
+# the Digest adapter (shelly-plug-digest.py and .service, see the unit file), then nginx -t and a reload.
+# The plug's web server needs HTTP Digest (each unit's web login). nginx has no Digest client, so the allowed requests
+# go to the adapter on a Unix socket only the nginx workers can open; the adapter checks the route again, answers the
+# plug's fresh challenge and checks the unit's identity before any switch. The browser never sees a plug login.
+
+# Same-origin POST only: the browser's Origin must be this page.
+map $http_origin $shelly_plug_cross {
+    default 1;
+    "https://192.0.2.10:8443" 0;
+}
+
+# Any other Host name on this address: closed.
+server {
+    listen 192.0.2.10:8443 ssl default_server;
+    server_name _;
+    ssl_certificate /etc/nginx/ssl/shelly-plug.crt;
+    ssl_certificate_key /etc/nginx/ssl/shelly-plug.key;
+    return 444;
+}
+
+server {
+    listen 192.0.2.10:8443 ssl;
+    server_name 192.0.2.10;
+    ssl_certificate /etc/nginx/ssl/shelly-plug.crt;
+    ssl_certificate_key /etc/nginx/ssl/shelly-plug.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    allow 192.0.2.0/24;
+    allow 127.0.0.1;
+    deny all;
+
+    auth_basic "Shelly plug";
+    auth_basic_user_file /etc/nginx/shelly-plug.htpasswd;
+
+    add_header Cache-Control "no-store" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    root /var/www/shelly-plug;
+    client_max_body_size 1k;
+
+    # ESPHome refuses a request whose Origin is not its own address: drop the browser's Origin after the check above.
+    proxy_set_header Origin "";
+    proxy_set_header Content-Length "";
+    proxy_pass_request_body off;
+    proxy_hide_header WWW-Authenticate;
+    proxy_redirect off;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 25s;
+    proxy_max_temp_file_size 0;
+
+    location = / {
+        default_type text/plain;
+        return 200 "Open the link of a plug alert (/u/<unit>/).\n";
+    }
+    location = /plug.js {
+        limit_except GET { deny all; }
+    }
+    location ~ "^/u/[a-z0-9][a-z0-9-]{0,30}/$" {
+        limit_except GET { deny all; }
+        try_files /index.html =404;
+    }
+    location ~ "^/u/[a-z0-9][a-z0-9-]{0,30}/(state\.json|nonce)$" {
+        limit_except GET { deny all; }
+        proxy_pass http://unix:/run/shelly-plug-digest/sock;
+    }
+    # ON only, with the single-use confirmation the plug issued for the revision shown.
+    location ~ "^/u/[a-z0-9][a-z0-9-]{0,30}/confirm$" {
+        limit_except POST { deny all; }
+        if ($shelly_plug_cross) { return 403; }
+        if ($http_content_length !~ "^0?$") { return 413; }
+        proxy_pass http://unix:/run/shelly-plug-digest/sock;
+    }
+    location / {
+        return 404;
+    }
+}
+
+# Prometheus scrape adapter: GET /u/<unit>/metrics only, loopback only. Prometheus has no Digest client, so its job
+# (deploy/prometheus/shelly-plug-scrape.yml) scrapes without credentials and the adapter logs in. A plug that does not
+# answer gives 502/504, so the target shows up=0 (no cached or stale answer).
+server {
+    listen 127.0.0.1:8444;
+    server_name _;
+
+    allow 127.0.0.1;
+    deny all;
+
+    location ~ "^/u/[a-z0-9][a-z0-9-]{0,30}/metrics$" {
+        limit_except GET { deny all; }
+        proxy_set_header Origin "";
+        proxy_pass_request_body off;
+        proxy_hide_header WWW-Authenticate;
+        proxy_redirect off;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 25s;
+        proxy_buffering off;
+        proxy_pass http://unix:/run/shelly-plug-digest/sock;
+    }
+
+    location / {
+        return 404;
+    }
+}

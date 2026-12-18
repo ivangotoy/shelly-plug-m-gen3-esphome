@@ -1,0 +1,28 @@
+# Digest login adapter for the plugs (deploy/nginx/shelly-plug-digest.py), used by shelly-plug.vhost.
+# Install: this file to /etc/systemd/system/, the script to /usr/local/lib/shelly-plug/shelly-plug-digest.py, the
+# units file /etc/shelly-plug/units (root, mode 0600, not in git; one line per unit "name http://ip user:password",
+# the web login of work/units/<unit>.yaml), the group: groupadd -r shelly-plug && usermod -aG shelly-plug http (the
+# nginx workers' user), then systemctl daemon-reload && systemctl enable --now shelly-plug-digest && systemctl
+# restart nginx. Only members of shelly-plug (the nginx workers) and root can open the socket.
+[Unit]
+Description=Shelly plug Digest login adapter for nginx (landing page and Prometheus scrape)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/shelly-plug/shelly-plug-digest.py
+DynamicUser=yes
+Group=shelly-plug
+LoadCredential=units:/etc/shelly-plug/units
+RuntimeDirectory=shelly-plug-digest
+RuntimeDirectoryMode=0750
+UMask=0117
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

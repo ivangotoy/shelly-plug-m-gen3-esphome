@@ -1,31 +1,63 @@
 # Shelly Plug M Gen3 (S3PL-30110EU), ESPHome image.
-# Relay (last state restored), button (press, hold 3 s restart, hold 8 s Wi-Fi setup access point), LED (load colour,
-# night mode, network status), BL0942 meter, NTC temperature, SSH console, web page, Prometheus metrics,
-# cut-offs (power, current, voltage, temperature) with Gotify alerts and optional voltage auto recovery,
-# one daily schedule, energy totals (lifetime, daily, monthly), runtime and switching counters, safe-mode boot.
-# Not included, because ESPHome cannot provide them: Shelly app and cloud, on-device graphs, Matter.
+# Relay (one controller decides every request), button (click on release: short press toggles, release after 3-6 s
+# restarts unless locked), LED (one renderer: identify, fault, network status, night mode, load colour;
+# static cyan during an update), BL0942 meter, NTC temperature, SSH console, web page and Prometheus metrics
+# behind Digest login, encrypted OTA only, cut-offs (power, current, voltage, temperature, meter) with a saved trip
+# latch and "Reset trip", voltage close gate, manual stop, Gotify alerts (queue with retry, token in a header,
+# verified HTTPS) and optional voltage auto recovery, standby off, appliance done alert, expected load absent alert,
+# energy cost (day/night tariff, no cost without a valid clock) and monthly budget alert, power quality (1 min
+# voltage min/max with sample count, sag and surge counters, apparent power, signed power factor), two daily
+# schedules with weekday choice plus sunset on / sunrise off (applied as one validated set, one arbiter, catch-up
+# after boot, monotonic end of a run), energy totals from the meter pulse counter, runtime and switching counters,
+# safe-mode boot, local history (1 h power, 48 hours, 62 days, 24 months; GET /history page and /history.json), relay
+# decision log (GET /decisions, SSH "events"), power-on state (after a power-on reset only), minimum off time,
+# button ON lock, power cycle (off for up to 24 h), auto-off, one-shot timer, network observer (alerts
+# only), Gotify alerts with a link to the LAN landing page on the server.
+# Relay logic: plug_logic.h (plain C++, host tests in tests/); ESPHome glue: plug_ext.h.
+# One image for every Plug M Gen3: nothing unit-specific is compiled in. The node name is plugmg3-<last 3 MAC
+# bytes>; a unit that ran an earlier image keeps plugmg3. The API key is provisioned at run time (scripts/provision.py
+# right after the upload; a unit without a key accepts the first key set), the web login, SSH login and keys, access
+# point password and Gotify token through the typed API actions below; until the unit has its key and web login,
+# every ON and every upload is refused. No ESPHome provisioning window: it closes the fallback access point of a
+# provisioned unit that boots while its network is down.
+# Runtime calibration, settings export and import (GET /settings.json, POST /settings), appliance health and learned
+# expected load alerts, network guard (shared AP monitor or separate modem), post-update self-check, event counters.
+# Not included, because ESPHome cannot provide them: Shelly app and cloud, Matter.
 # No Wi-Fi credentials in this image: it starts the fallback access point and the captive portal if the stored network is lost.
-
-# Change these two before the first build.
-substitutions:
-  # IANA time zone for the daily schedule, night mode and the daily/monthly energy totals.
-  timezone: "UTC"
-  # Login name for the SSH console.
-  ssh_user: "admin"
 
 esphome:
   name: plugmg3
   friendly_name: "Shelly Plug M Gen3"
-  # Restore the relay state from before the power loss, before Wi-Fi starts.
+  # Power-on state, after the globals and entities loaded their saved values (the old ones are read once to
+  # migrate). Last state, On or Off, applied only after a power-on reset (a software restart brings back the state
+  # before it, a crash leaves the relay off); an ON waits until the meter and the temperature are ready and the
+  # voltage is inside the limits (at most 60 s) and until the minimum off time has passed since boot. A relay that is
+  # on stays on through the restart after an upload (pad hold, glue/io.h).
   on_boot:
+    # Unit identity and provisioned values, before Wi-Fi, mDNS, the API, the web server and SSH start.
     - priority: 800
       then:
-        - lambda: |-
-            if (id(relay_last)) {
-              id(relay).turn_on();
-            } else {
-              id(relay).turn_off();
-            }
+        - lambda: plugext::unit_boot();
+    - priority: 600
+      then:
+        - lambda: plugext::boot();
+    # GET /history, /history.json and /decisions, the alert sender and the SSH read commands: after Wi-Fi, like the
+    # Prometheus handler.
+    - priority: 249
+      then:
+        # The secrets come in as script parameters, so that the config output shows them as !secret.
+        - script.execute:
+            id: start_ext
+            gotify_url: !secret gotify_url
+            gotify_ca: !secret gotify_ca
+            action_url: !secret gotify_action_url
+  on_shutdown:
+    then:
+      - lambda: plugext::shutdown();
+  includes:
+    - plug_logic.h
+    - plug_ext.h
+    - glue
 
 external_components:
   - source:
@@ -58,89 +90,210 @@ esp32:
       CONFIG_MBEDTLS_THREADING_C: "y"
       CONFIG_MBEDTLS_THREADING_ALT: "n"
       CONFIG_MBEDTLS_THREADING_PTHREAD: "y"
+      # Alerts: the Gotify server accepts TLS 1.3 only; without this the handshake is refused (protocol version)
+      CONFIG_MBEDTLS_SSL_PROTO_TLS1_3: "y"
       # libssh calls access() and mkdir(), which ESP-IDF only provides with directory support
       CONFIG_VFS_SUPPORT_DIR: "y"
       # vTaskList() for the "tasks" console command
       CONFIG_FREERTOS_USE_TRACE_FACILITY: "y"
       CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS: "y"
+      # Wi-Fi join as before ESPHome 2026.12.1, which turns WPA3 compatible mode off by default on ESP-IDF 6
+      CONFIG_ESP_WIFI_WPA3_COMPATIBLE_SUPPORT: "y"
     advanced:
+      # Stays off: the bootloader on this plug was built with rollback off (conversion package, ESPHome 2026.11.3),
+      # so the app-side setting would change nothing there (see README).
       enable_ota_rollback: false
 
 logger:
   hardware_uart: UART0  # the default USB port uses GPIOs that some Shellys need
 
 api:
+  id: api_server
   # No API client connects (no Home Assistant): the default reboot_timeout of 15 min restarted the plug every 15 min.
   reboot_timeout: 0s
-  encryption:
-    key: !secret api_key
+  # The unit key is set at run time (scripts/provision.py) and saved on the plug; with a key only encrypted sessions
+  # with that key are accepted. No key in the image.
+  encryption: {}
+  # Typed provisioning. Each action runs only on a keyed session and checks its values; they act
+  # after apply_unit (restart, only under maintenance: relay off, nothing pending). Every
+  # action answers success or the reason. Values are never logged.
+  actions:
+    - action: set_web_login
+      variables:
+        username: string
+        password: string
+      then:
+        - api.respond:
+            success: !lambda "return plugext::prov_web_login(username, password);"
+            error_message: !lambda "return plugext::prov_error();"
+    - action: set_ssh_login
+      variables:
+        username: string
+        password: string
+      then:
+        - api.respond:
+            success: !lambda "return plugext::prov_ssh_login(username, password);"
+            error_message: !lambda "return plugext::prov_error();"
+    - action: set_ssh_authorized_keys
+      variables:
+        keys: string
+      then:
+        - api.respond:
+            success: !lambda "return plugext::prov_ssh_keys(keys);"
+            error_message: !lambda "return plugext::prov_error();"
+    - action: set_ssh_host_key
+      variables:
+        key: string
+      then:
+        - api.respond:
+            success: !lambda "return plugext::prov_ssh_host_key(key);"
+            error_message: !lambda "return plugext::prov_error();"
+    - action: set_ap_password
+      variables:
+        password: string
+      then:
+        - api.respond:
+            success: !lambda "return plugext::prov_ap_password(password);"
+            error_message: !lambda "return plugext::prov_error();"
+    - action: set_gotify_token
+      variables:
+        token: string
+      then:
+        - api.respond:
+            success: !lambda "return plugext::prov_gotify_token(token);"
+            error_message: !lambda "return plugext::prov_error();"
+    - action: apply_unit
+      then:
+        - api.respond:
+            success: !lambda "return plugext::apply_unit();"
+            error_message: !lambda "return plugext::prov_error();"
 
+# Uploads only encrypted with the unit key and with no start pending; the relay may be on (held on through the
+# restart). In safe mode the saved key alone. The web upload that captive_portal brings (POST /update, no key check,
+# no login in safe mode) is refused in every boot mode. The API of a unit without its key stays closed until the
+# enrollment window is opened by a button press (see components/ota_key_required).
+ota_key_required:
+  ota_id: ota_native
+  admit: !lambda "return plugext::ota_admit();"
+  api_id: api_server
+  api_admit: !lambda "return plugext::api_admit();"
+
+# Encrypted uploads only, with the unit key: the key comes from the API (safe mode reads the saved one); a
+# unit without a key refuses every upload (on_begin restarts before the first byte is written). No partition
+# (bootloader, table) access. The upload blocks the main loop: the LED shows static cyan from the start.
 ota:
   - platform: esphome
-    allow_partition_access: true
+    id: ota_native
+    on_begin:
+      - lambda: plugext::ota_begin();
+    on_end:
+      - lambda: plugext::ota_end(true);
+    on_error:
+      - lambda: plugext::ota_end(false);
+    on_abort:
+      - lambda: plugext::ota_end(false);
 
+# Digest login for the page, the REST endpoints, /metrics, /history and /decisions; no upload through the
+# page. "ota: false" does not stop the captive portal's own upload: ota_key_required refuses it. The captive
+# portal of the fallback access point (Wi-Fi setup only) has no login: the access point password protects it.
 web_server:
   version: 3
   local: true
+  js_include: history.js
+  ota: false
+  # The login is the unit's provisioned one, set at boot (plug_ext.h unit_boot); a unit without one gets a random
+  # login nobody knows. These two values are placeholders that never act.
+  auth:
+    type: digest
+    username: "set-at-boot"
+    password: "set-at-boot-placeholder"
+  sorting_groups:
+    - id: sg_control
+      name: "Control"
+      sorting_weight: 10
+    - id: sg_protection
+      name: "Protection"
+      sorting_weight: 20
+    - id: sg_schedules
+      name: "Schedules"
+      sorting_weight: 30
+    - id: sg_timers
+      name: "Timers"
+      sorting_weight: 40
+    - id: sg_energy
+      name: "Energy and cost"
+      sorting_weight: 50
+    - id: sg_network
+      name: "Network"
+      sorting_weight: 60
+    - id: sg_diag
+      name: "Diagnostics"
+      sorting_weight: 70
+    - id: sg_settings
+      name: "Settings"
+      sorting_weight: 80
 
+# Local copy in components/prometheus: the page is sent in chunks (the stock one ran out of heap and crashed).
 prometheus:
+  # Text values only of these (stable, few values); the other text sensors and the text entities are left out.
+  text_values: [fw_build, unit_id, upd_state, health_state]
 
 wifi:
+  # The plug runs without an API client and must keep switching without Wi-Fi: no restart after a lost network
+  # (the default restarts after 15 min).
+  reboot_timeout: 0s
   ap:
     ssid: "PlugMG3-fallback"
     password: !secret ap_password
 
 captive_portal:
 
-# After repeated failed boots the plug starts in safe mode, where Wi-Fi, API and OTA still run.
+# After repeated failed boots the plug starts in safe mode: only Wi-Fi and OTA run there (no API, no relay logic,
+# no cut-offs), so a new image can be uploaded.
 safe_mode:
+  # The relay pin is driven off at once (the relay output component is not set up in safe mode).
+  on_safe_mode:
+    - lambda: plugext::safe_mode_entered();
 
+# Alerts are sent by a task in plug_ext.h (queue with retry, never blocks the main loop). This block stays for its
+# client settings: the HTTP client and the certificate bundle in the build (HTTPS verified).
 http_request:
   id: http
-  verify_ssl: false
+  verify_ssl: true
   timeout: 10s
 
-script:
-  - id: send_alert
-    mode: queued
-    parameters:
-      title: string
-      message: string
-    then:
-      - http_request.post:
-          url: !secret gotify_url
-          request_headers:
-            Content-Type: application/json
-          body: !lambda |-
-            return json::build_json([&](JsonObject root) {
-              root["title"] = title;
-              root["message"] = message;
-              root["priority"] = 8;
-            });
-
+# LAN time source first, then two pool hosts. Without a valid time no schedule, tariff or night window acts.
 time:
   - platform: sntp
     id: ntp_time
-    timezone: ${timezone}
+    timezone: UTC  # set your own time zone (tz database name)
+    servers:
+      - !secret ntp_server
+      - 0.pool.ntp.org
+      - 1.pool.ntp.org
     on_time_sync:
+      - lambda: plugext::on_time_sync();
       - logger.log:
           level: INFO
           format: "time synced: %02d:%02d local"
           args: [ 'id(ntp_time).now().hour', 'id(ntp_time).now().minute' ]
 
+# Sunrise and sunset for the sun schedule: set latitude and longitude to your own location.
+sun:
+  id: sun_calc
+  latitude: 0.0
+  longitude: 0.0
+
+debug:
+  update_interval: 60s
+
 globals:
+  # Old saved values, read once at the first boot of this image to migrate them into the new records
+  # (plug_ext.h boot()); never written.
   - id: energy_saved
     type: float
     restore_value: yes
     initial_value: '0'
-  - id: energy_base
-    type: float
-    restore_value: no
-    initial_value: '0'
-  - id: energy_base_set
-    type: bool
-    restore_value: no
-    initial_value: 'false'
   - id: energy_month_start
     type: float
     restore_value: yes
@@ -149,316 +302,458 @@ globals:
     type: bool
     restore_value: yes
     initial_value: 'false'
-  - id: vfault_active
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: vfault_prev
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: vfault_clear_count
-    type: int
-    restore_value: no
-    initial_value: '0'
-  - id: power_alert_latched
-    type: bool
-    restore_value: no
-    initial_value: 'false'
   - id: runtime_saved
     type: float
     restore_value: yes
     initial_value: '0'
-  - id: runtime_base
-    type: float
-    restore_value: no
-    initial_value: '0'
-  - id: runtime_base_set
-    type: bool
-    restore_value: no
-    initial_value: 'false'
   - id: switch_cycles
     type: int
     restore_value: yes
     initial_value: '0'
-  - id: meter_last_ms
-    type: uint32_t
-    restore_value: no
-    initial_value: '0'
-  # year * 12 + month the monthly total belongs to (0 = not recorded yet)
   - id: energy_month_key
     type: int
     restore_value: yes
     initial_value: '0'
-  # Last schedule event acted on: minute since 1970 * 2 + 0 on / 1 off (0 = none)
   - id: sched_last_event
     type: int
     restore_value: yes
     initial_value: '0'
-  # Schedule settings the last event belongs to: on minute * 1440 + off minute (-1 = schedule off)
-  - id: sched_cfg
+  - id: sched2_last_event
     type: int
     restore_value: yes
-    initial_value: '-1'
-  - id: led_status_shown
-    type: bool
-    restore_value: no
-    initial_value: 'false'
+    initial_value: '0'
+  - id: sunset_last_event
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: sunrise_last_event
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: cost_saved
+    type: double
+    restore_value: yes
+    initial_value: '0'
+  - id: cost_day_start
+    type: double
+    restore_value: yes
+    initial_value: '0'
+  - id: cost_day_key
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: cost_month_start
+    type: double
+    restore_value: yes
+    initial_value: '0'
+  - id: cost_month_key
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  # Old sag and surge counters (now saved with their in-progress flags in plug_vq_v1).
+  - id: volt_sags
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  - id: volt_surges
+    type: int
+    restore_value: yes
+    initial_value: '0'
 
 switch:
+  # The relay pin. Written only by plugext::pin_write(), called by the controller.
   - platform: gpio
-    id: relay
-    name: "Relay"
+    id: relay_out
+    name: "Relay output"
+    internal: true
     pin: GPIO0
     restore_mode: ALWAYS_OFF
-    on_turn_on:
-      - if:
-          condition:
-            lambda: |-
-              return id(overload).state || id(overheating).state || id(overvoltage).state ||
-                     id(undervoltage).state || id(meter_fault).state;
-          then:
-            - switch.turn_off: relay
-            - logger.log:
-                level: WARN
-                format: "relay on refused: a cut-off is still active"
-          else:
-            - lambda: |-
-                if (!id(relay_last)) id(switch_cycles) = id(switch_cycles) + 1;
-                id(relay_last) = true;
-            - light.turn_on:
-                id: led
-                brightness: 50%
-                red: 100%
-                green: 100%
-                blue: 100%
-    on_turn_off:
-      - lambda: id(relay_last) = false;
-      - light.turn_off: led
-  # Daily on/off schedule. Off until switched on from the web page; times are local (substitution timezone).
+  # Public relay switch (web page, API, Prometheus, SSH): every write is a request to the controller, which may
+  # refuse an ON (the reason is in "Last request", "Block reason" and "Next eligible ON"). The state is the
+  # commanded output; a refused ON is shown as OFF at once. An OFF by hand sets the manual stop.
+  - platform: template
+    name: "Relay"
+    id: relay
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: plugext::request(true, plogic::Source::USER);
+    turn_off_action:
+      - lambda: plugext::request(false, plogic::Source::USER);
+    web_server:
+      sorting_group_id: sg_control
+  # Button ON lock: the button cannot switch the relay on (it can still switch it off).
+  - platform: template
+    name: "Button ON lock"
+    id: button_lock
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_control
+  # Button restart lock: a release after 3-6 s does not restart the plug.
+  - platform: template
+    name: "Button restart lock"
+    id: button_restart_lock
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_control
+  # Daily on/off schedule. Off until switched on from the web page; times are local (the time zone above). Schedule
+  # settings act only after "Apply schedule".
   - platform: template
     name: "Schedule"
     id: schedule_enabled
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
-  # After an over- or undervoltage cut-off the relay comes back on by itself once the voltage has been in range
-  # for 30 s. Off by default, like the stock option.
+    web_server:
+      sorting_group_id: sg_schedules
+  # After an over- or undervoltage cut-off the relay comes back on by itself once the voltage has been inside the
+  # limits with 5 V margin for 30 s of fresh readings; not after a trip of a timed, auto-off or scheduled run (it
+  # stays latched). Off by default, like the stock option.
   - platform: template
     name: "Voltage auto recovery"
     id: voltage_auto_recovery
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
-  # Night mode: the LED stays off between the two hours. Off by default.
+    web_server:
+      sorting_group_id: sg_protection
+  # Night mode: the LED stays off between the two hours (a fault still shows). Off by default.
   - platform: template
     name: "Night mode"
     id: night_mode
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_settings
+  # Second daily schedule, same rules as the first one. Off by default.
+  - platform: template
+    name: "Schedule 2"
+    id: schedule2_enabled
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_schedules
+  # Sun schedule: relay on at sunset, off at sunrise (each plus the sun offset). Off by default.
+  - platform: template
+    name: "Sunset on"
+    id: sunset_on
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    name: "Sunrise off"
+    id: sunrise_off
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_schedules
+  # Standby off: relay off once the power stays below the threshold for the delay. Off by default.
+  - platform: template
+    name: "Standby off"
+    id: standby_off
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_timers
+  # Appliance done alert: one Gotify alert when a run ends. Off by default.
+  - platform: template
+    name: "Done alert"
+    id: done_alert
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_timers
+  # Two-tariff meter: night hours at the night price. Off: everything at the day price (single-scale meter).
+  - platform: template
+    name: "Two-tariff meter"
+    id: two_tariff
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: sg_energy
+  # Expected load alert (opt in): one alert when the relay is on but the load stays below the threshold for the
+  # delay (after 60 s start-up grace). Never switches. Off by default; not for cyclic loads such as a fridge.
+  - platform: template
+    name: "Expected load alert"
+    id: expected_load
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_timers
+  # Network observer pause: no ping and no alert while on (for planned work on the network).
+  - platform: template
+    name: "Watchdog pause"
+    id: wd_pause
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_network
+    on_turn_on:
+      - lambda: plugext::net_config_changed_(false);
+    on_turn_off:
+      - lambda: plugext::net_config_changed_(false);
+  # Separate-modem network guard: without this permission the guard only observes and alerts. Not exported.
+  - platform: template
+    name: "Network cycle permission"
+    id: net_permit
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_network
+    on_turn_on:
+      - lambda: plugext::net_config_changed_(false);
+    on_turn_off:
+      - lambda: plugext::net_config_changed_(false);
+  # Appliance health alert (opt in): silent until 9 complete days (7 baseline + 2) exist.
+  - platform: template
+    name: "Appliance health alert"
+    id: health_alert
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: sg_timers
 
 binary_sensor:
   - platform: gpio
     id: button_input
     name: "Button"
-    # Idle reads high with the internal pull-up: invert so that pressed is true.
+    # The internal pull-up is requested: idle reads high, pressed low; inverted so that pressed is true.
     pin:
       number: GPIO7
       inverted: true
+      mode:
+        input: true
+        pullup: true
+    # Each action runs on release, by how long the button was held: 50-500 ms toggles (while off with a power cycle
+    # return pending it cancels the return instead), 3-6 s restarts unless "Button restart lock" is on or a storage
+    # fault is shown (the Restart button refuses then). Other lengths do nothing. The old 8-20 s Wi-Fi setup shortcut
+    # is gone: on its timeout ESPHome writes the old station settings back, which can undo a change made in the
+    # portal meanwhile.
     on_click:
       - min_length: 50ms
         max_length: 500ms
         then:
-          - switch.toggle: relay
+          - lambda: plugext::button_press();
       - min_length: 3s
         max_length: 6s
         then:
-          - button.press: restart_button
-      - min_length: 8s
-        max_length: 20s
-        then:
-          # Points the station at a network that does not exist for 5 min, without saving it: the fallback access
-          # point and its portal start after ap_timeout (90 s); afterwards the saved network is used again.
-          - wifi.configure:
-              ssid: "plugmg3-setup-none"
-              password: !secret ap_password
-              save: false
-              timeout: 300s
-  # Cut-offs: the relay goes off when a limit stays exceeded for 2 s. While the fault lasts the relay cannot be
-  # switched on; once it has cleared the relay stays off until it is switched on again (stock behaviour without
-  # auto recovery). Power and current limits: Shelly's rating for this model (13 A / 3000 W).
-  # Temperature limit: Shelly's thermal protection (95 C). Voltage limits: chosen defaults, Shelly publishes none.
+          - if:
+              condition:
+                switch.is_off: button_restart_lock
+              then:
+                - button.press: restart_button
+    web_server:
+      sorting_group_id: sg_control
+  # Cut-offs (plug_ext.h, plug_logic.h): evaluated on every meter frame and every second. Overload: the relay goes
+  # off on the first trusted frame at or above the power or the current limit (no time curve; a motor or lamp
+  # inrush above the limit trips too). Voltage and temperature: off when a limit stays exceeded for 2 s. Meter
+  # fault: no meter frame for 5 s, a frozen meter, or no valid temperature for 15 s. A trip is latched and saved:
+  # while latched no ON at all, also not by hand, until "Reset trip" (relay off, inputs ready, no cut-off,
+  # temperature 10 C below its limit). While a fault lasts the relay cannot be switched on, and an ON needs the latest
+  # voltage inside the limits.
+  # Power and current ceilings: Shelly's published rating for this model (13 A, 3000 W for resistive loads only).
+  # Voltage: 230 V +-10 % (207-253 V); the switching rating is 240 V. Temperature: 95 C is a ceiling of this image,
+  # not a published Shelly figure (none is published).
   - platform: template
     name: "Overload"
     id: overload
     device_class: problem
-    lambda: |-
-      return id(power).state > id(power_limit).state || id(current).state > id(current_limit).state;
-    filters:
-      - delayed_on: 2s
-    on_press:
-      - lambda: id(vfault_active) = false;
-      - switch.turn_off: relay
-      - logger.log:
-          level: WARN
-          format: "overload: relay off (power %.1f W, limit %.0f W; current %.3f A, limit %.1f A)"
-          args: [ 'id(power).state', 'id(power_limit).state', 'id(current).state', 'id(current_limit).state' ]
-      - script.execute:
-          id: send_alert
-          title: "Shelly Plug M Gen3: overload"
-          message: !lambda |-
-            char buf[160];
-            snprintf(buf, sizeof(buf), "Relay off: power %.0f W (limit %.0f W), current %.2f A (limit %.1f A)", id(power).state, id(power_limit).state, id(current).state, id(current_limit).state);
-            return std::string(buf);
+    lambda: return plugext::fault(plogic::F_OVERLOAD);
+    web_server:
+      sorting_group_id: sg_protection
   - platform: template
     name: "Overheating"
     id: overheating
     device_class: problem
-    lambda: |-
-      return id(ntc_temperature).state > id(temp_limit).state;
-    filters:
-      - delayed_on: 2s
-    on_press:
-      - lambda: id(vfault_active) = false;
-      - switch.turn_off: relay
-      - logger.log:
-          level: WARN
-          format: "overtemperature: relay off (temperature %.1f C, limit %.0f C)"
-          args: [ 'id(ntc_temperature).state', 'id(temp_limit).state' ]
-      - script.execute:
-          id: send_alert
-          title: "Shelly Plug M Gen3: overheating"
-          message: !lambda |-
-            char buf[120];
-            snprintf(buf, sizeof(buf), "Relay off: temperature %.1f C (limit %.0f C)", id(ntc_temperature).state, id(temp_limit).state);
-            return std::string(buf);
+    lambda: return plugext::fault(plogic::F_OVERHEAT);
+    web_server:
+      sorting_group_id: sg_protection
   - platform: template
     name: "Overvoltage"
     id: overvoltage
     device_class: problem
-    lambda: |-
-      return id(voltage).state > id(voltage_limit_high).state;
-    filters:
-      - delayed_on: 2s
-    on_press:
-      - lambda: |-
-          if (!id(vfault_active)) id(vfault_prev) = id(relay).state;
-          id(vfault_active) = true;
-          id(vfault_clear_count) = 0;
-      - switch.turn_off: relay
-      - logger.log:
-          level: WARN
-          format: "overvoltage: relay off (voltage %.1f V, limit %.0f V)"
-          args: [ 'id(voltage).state', 'id(voltage_limit_high).state' ]
-      - script.execute:
-          id: send_alert
-          title: "Shelly Plug M Gen3: overvoltage"
-          message: !lambda |-
-            char buf[120];
-            snprintf(buf, sizeof(buf), "Relay off: voltage %.1f V (limit high %.0f V)", id(voltage).state, id(voltage_limit_high).state);
-            return std::string(buf);
+    lambda: return plugext::fault(plogic::F_OVERVOLT);
+    web_server:
+      sorting_group_id: sg_protection
   - platform: template
     name: "Undervoltage"
     id: undervoltage
     device_class: problem
-    lambda: |-
-      return id(voltage).state < id(voltage_limit_low).state;
-    filters:
-      - delayed_on: 2s
-    on_press:
-      - lambda: |-
-          if (!id(vfault_active)) id(vfault_prev) = id(relay).state;
-          id(vfault_active) = true;
-          id(vfault_clear_count) = 0;
-      - switch.turn_off: relay
-      - logger.log:
-          level: WARN
-          format: "undervoltage: relay off (voltage %.1f V, limit %.0f V)"
-          args: [ 'id(voltage).state', 'id(voltage_limit_low).state' ]
-      - script.execute:
-          id: send_alert
-          title: "Shelly Plug M Gen3: undervoltage"
-          message: !lambda |-
-            char buf[120];
-            snprintf(buf, sizeof(buf), "Relay off: voltage %.1f V (limit low %.0f V)", id(voltage).state, id(voltage_limit_low).state);
-            return std::string(buf);
-
+    lambda: return plugext::fault(plogic::F_UNDERVOLT);
+    web_server:
+      sorting_group_id: sg_protection
   - platform: template
     name: "Meter fault"
     id: meter_fault
     device_class: problem
-    lambda: |-
-      uint32_t now = millis();
-      if (now < 30000) return false;
-      return (now - id(meter_last_ms)) > 30000 || isnan(id(ntc_temperature).state);
-    filters:
-      - delayed_on: 2s
-    on_press:
-      - lambda: id(vfault_active) = false;
-      - switch.turn_off: relay
-      - logger.log:
-          level: WARN
-          format: "meter fault: relay off (no meter reading for %.0f s, temperature %.1f C)"
-          args: [ '(millis() - id(meter_last_ms)) / 1000.0f', 'id(ntc_temperature).state' ]
-      - script.execute:
-          id: send_alert
-          title: "Shelly Plug M Gen3: meter fault"
-          message: !lambda |-
-            char buf[120];
-            snprintf(buf, sizeof(buf), "Relay off: no meter reading for %.0f s or no valid temperature (%.1f C)", (millis() - id(meter_last_ms)) / 1000.0f, id(ntc_temperature).state);
-            return std::string(buf);
+    lambda: return plugext::fault(plogic::F_METER);
+    web_server:
+      sorting_group_id: sg_protection
+  # Relay commanded off for more than 13 s, but the meter shows more than 5 W or 0.05 A for 10 s (one alert per
+  # off period, no action). The relay has no contact feedback: this is load evidence, not proof of a welded contact,
+  # and an unplugged load can hide a welded one.
+  - platform: template
+    name: "Load detected while off"
+    id: load_while_off
+    device_class: problem
+    lambda: return plugext::P().lwo.active;
+    web_server:
+      sorting_group_id: sg_protection
+  # A trip is latched (saved) until "Reset trip".
+  - platform: template
+    name: "Trip latched"
+    id: trip_latched
+    device_class: problem
+    lambda: return plugext::P().ctrl.latched();
+    web_server:
+      sorting_group_id: sg_protection
+  # Manual stop (saved): the relay was switched off by hand; schedules, timers and the power-on state cannot switch
+  # it on until it is switched on by hand.
+  - platform: template
+    name: "Manual stop"
+    id: manual_stop
+    lambda: return plugext::P().ctrl.manual_stop();
+    web_server:
+      sorting_group_id: sg_control
+  # The unit has its API key and its web login; until then every ON is refused.
+  - platform: template
+    name: "Commissioned"
+    id: commissioned
+    lambda: return plugext::unit_commissioned();
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  # The relay record is not saved (a protective change in effect, its save retried), and the network
+  # guard lockout.
+  - platform: template
+    name: "Storage fault"
+    id: storage_fault
+    lambda: return plugext::P().ctrl.store_fault();
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  # A start is pending (power-on, timed ON, power cycle return, voltage recovery): maintenance waits (provision.py
+  # --clear-key reads it).
+  - platform: template
+    name: "Start pending"
+    id: start_pending
+    lambda: return plugext::P().ctrl.pending_start();
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  # The last energy checkpoint attempt was skipped (no NVS room) or a part of it was not saved; off after a complete
+  # one (the next attempt writes every part again).
+  - platform: template
+    name: "Checkpoint failed"
+    id: checkpoint_failed
+    lambda: return plugext::P().cp_failures != 0;
+    entity_category: diagnostic
+    device_class: problem
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: template
+    name: "Network lockout"
+    id: net_lockout
+    lambda: return plugext::P().net_budget.lockout != 0;
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_network
 
 number:
   - platform: template
     name: "Power limit"
     id: power_limit
-    min_value: 0
+    min_value: 100
     max_value: 3000
     step: 10
     unit_of_measurement: "W"
     optimistic: true
     restore_value: true
     initial_value: 3000
+    web_server:
+      sorting_group_id: sg_protection
   - platform: template
     name: "Current limit"
     id: current_limit
-    min_value: 0
+    min_value: 0.5
     max_value: 13
     step: 0.1
     unit_of_measurement: "A"
     optimistic: true
     restore_value: true
     initial_value: 13
+    web_server:
+      sorting_group_id: sg_protection
   - platform: template
     name: "Temperature limit"
     id: temp_limit
-    min_value: 0
-    max_value: 100
+    min_value: 40
+    max_value: 95
     step: 1
     unit_of_measurement: "°C"
     optimistic: true
     restore_value: true
     initial_value: 95
+    web_server:
+      sorting_group_id: sg_protection
+  # Limits: a saved value outside the range is set to the nearest end at boot, and protection never uses a value
+  # outside these ranges. Voltage limits: a value that would make low >= high is refused (the old value stays).
   - platform: template
     name: "Voltage limit high"
     id: voltage_limit_high
-    min_value: 0
-    max_value: 300
+    min_value: 230
+    max_value: 253
     step: 1
     unit_of_measurement: "V"
-    optimistic: true
-    restore_value: true
-    initial_value: 280
+    optimistic: false  # The value is shown and saved only after the pair check (pair_set)
+    initial_value: 253
+    set_action:
+      - lambda: plugext::pair_set(id(voltage_limit_high), x, false, id(voltage_limit_low));
+    web_server:
+      sorting_group_id: sg_protection
   - platform: template
     name: "Voltage limit low"
     id: voltage_limit_low
-    min_value: 0
-    max_value: 300
+    min_value: 180
+    max_value: 225
     step: 1
     unit_of_measurement: "V"
+    optimistic: false  # The value is shown and saved only after the pair check (pair_set)
+    initial_value: 207
+    set_action:
+      - lambda: plugext::pair_set(id(voltage_limit_low), x, true, id(voltage_limit_high));
+    web_server:
+      sorting_group_id: sg_protection
+  # Minimum off time before the relay may close again (also after boot); 0 = off. Never delays an OFF.
+  - platform: template
+    name: "Minimum off time"
+    id: min_off_time
+    min_value: 0
+    max_value: 600
+    step: 1
+    unit_of_measurement: "s"
     optimistic: true
     restore_value: true
-    initial_value: 180
+    initial_value: 0
+    web_server:
+      sorting_group_id: sg_control
+  # Off time of "Power cycle once" (off for N), up to 24 h; not shorter than the minimum off time.
+  - platform: template
+    name: "Cycle off time"
+    id: cycle_off_time
+    min_value: 1
+    max_value: 86400
+    step: 1
+    unit_of_measurement: "s"
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+    web_server:
+      sorting_group_id: sg_control
+  # Old schedule times: read once at the first boot of this image into the time entities below; not shown.
   - platform: template
     name: "Schedule on hour"
+    internal: true
     id: sched_on_hour
     min_value: 0
     max_value: 23
@@ -468,6 +763,7 @@ number:
     initial_value: 8
   - platform: template
     name: "Schedule on minute"
+    internal: true
     id: sched_on_minute
     min_value: 0
     max_value: 59
@@ -477,6 +773,7 @@ number:
     initial_value: 0
   - platform: template
     name: "Schedule off hour"
+    internal: true
     id: sched_off_hour
     min_value: 0
     max_value: 23
@@ -486,6 +783,7 @@ number:
     initial_value: 20
   - platform: template
     name: "Schedule off minute"
+    internal: true
     id: sched_off_minute
     min_value: 0
     max_value: 59
@@ -504,8 +802,12 @@ number:
     optimistic: true
     restore_value: true
     initial_value: 0
+    web_server:
+      sorting_group_id: sg_timers
+  # Old night hours: read once at the first boot of this image into "Night start" and "Night end".
   - platform: template
     name: "Night start hour"
+    internal: true
     id: night_start_hour
     min_value: 0
     max_value: 23
@@ -515,6 +817,7 @@ number:
     initial_value: 22
   - platform: template
     name: "Night end hour"
+    internal: true
     id: night_end_hour
     min_value: 0
     max_value: 23
@@ -522,12 +825,804 @@ number:
     optimistic: true
     restore_value: true
     initial_value: 7
+  - platform: template
+    name: "Schedule 2 on hour"
+    internal: true
+    id: sched2_on_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 8
+  - platform: template
+    name: "Schedule 2 on minute"
+    internal: true
+    id: sched2_on_minute
+    min_value: 0
+    max_value: 59
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+  - platform: template
+    name: "Schedule 2 off hour"
+    internal: true
+    id: sched2_off_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 20
+  - platform: template
+    name: "Schedule 2 off minute"
+    internal: true
+    id: sched2_off_minute
+    min_value: 0
+    max_value: 59
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+  # Minutes added to sunset and sunrise (negative = earlier).
+  - platform: template
+    name: "Sun offset"
+    id: sun_offset
+    min_value: -120
+    max_value: 120
+    step: 1
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    name: "Standby power threshold"
+    id: standby_threshold
+    min_value: 0
+    max_value: 100
+    step: 0.5
+    unit_of_measurement: "W"
+    optimistic: true
+    restore_value: true
+    initial_value: 5
+    web_server:
+      sorting_group_id: sg_timers
+  - platform: template
+    name: "Standby delay"
+    id: standby_delay
+    min_value: 1
+    max_value: 240
+    step: 1
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+    web_server:
+      sorting_group_id: sg_timers
+  # Done alert powers: a value that would make idle >= running is rejected (the old value comes back).
+  - platform: template
+    name: "Done running power"
+    id: done_run_power
+    min_value: 0
+    max_value: 3000
+    step: 1
+    unit_of_measurement: "W"
+    optimistic: false  # The value is shown and saved only after the pair check (pair_set)
+    initial_value: 20
+    set_action:
+      - lambda: plugext::pair_set(id(done_run_power), x, false, id(done_idle_power));
+    web_server:
+      sorting_group_id: sg_timers
+  - platform: template
+    name: "Done idle power"
+    id: done_idle_power
+    min_value: 0
+    max_value: 3000
+    step: 0.5
+    unit_of_measurement: "W"
+    optimistic: false  # The value is shown and saved only after the pair check (pair_set)
+    initial_value: 3
+    set_action:
+      - lambda: plugext::pair_set(id(done_idle_power), x, true, id(done_run_power));
+    web_server:
+      sorting_group_id: sg_timers
+  - platform: template
+    name: "Done idle time"
+    id: done_idle_time
+    min_value: 1
+    max_value: 120
+    step: 1
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 3
+    web_server:
+      sorting_group_id: sg_timers
+  # Electricity prices per kWh: set your tariff (0 until set). A single-scale meter pays the day price.
+  - platform: template
+    name: "Price day"
+    id: price_day
+    min_value: 0
+    max_value: 1
+    step: 0.00001
+    unit_of_measurement: "EUR/kWh"
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Price night"
+    id: price_night
+    min_value: 0
+    max_value: 1
+    step: 0.00001
+    unit_of_measurement: "EUR/kWh"
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    web_server:
+      sorting_group_id: sg_energy
+  # Monthly cost budget (0 = off): one alert at 80 % and one at 100 % per month. Never switches the relay.
+  - platform: template
+    name: "Monthly budget"
+    id: monthly_budget
+    min_value: 0
+    max_value: 1000
+    step: 0.5
+    unit_of_measurement: "EUR"
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    web_server:
+      sorting_group_id: sg_energy
+  # Sag and surge thresholds: a value that would make sag >= surge is rejected (the old value comes back).
+  - platform: template
+    name: "Voltage sag threshold"
+    id: sag_threshold
+    min_value: 0
+    max_value: 300
+    step: 1
+    unit_of_measurement: "V"
+    optimistic: false  # The value is shown and saved only after the pair check (pair_set)
+    initial_value: 207
+    set_action:
+      - lambda: plugext::pair_set(id(sag_threshold), x, true, id(surge_threshold));
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Voltage surge threshold"
+    id: surge_threshold
+    min_value: 0
+    max_value: 300
+    step: 1
+    unit_of_measurement: "V"
+    optimistic: false  # The value is shown and saved only after the pair check (pair_set)
+    initial_value: 253
+    set_action:
+      - lambda: plugext::pair_set(id(surge_threshold), x, false, id(sag_threshold));
+    web_server:
+      sorting_group_id: sg_energy
+  # Auto-off in minutes (0 = off): counts from each accepted switch-on, once per close (a repeated ON does not extend
+  # it). A restart during such a run leaves the relay off.
+  - platform: template
+    name: "Auto-off after"
+    id: auto_off_after
+    min_value: 0
+    max_value: 1440
+    step: 1
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    web_server:
+      sorting_group_id: sg_timers
+  # One-shot timer: "Timer start" arms a timed ON (only while off) or a timed OFF (only while on) after this
+  # many minutes; a second one needs "Timer cancel" first. A restart cancels it (a timed OFF run stays off).
+  - platform: template
+    name: "Timer minutes"
+    id: timer_minutes
+    min_value: 1
+    max_value: 1440
+    step: 1
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 30
+    web_server:
+      sorting_group_id: sg_timers
+  # Expected load alert: threshold and delay.
+  - platform: template
+    name: "Expected load threshold"
+    id: expected_load_threshold
+    min_value: 0.5
+    max_value: 3000
+    step: 0.5
+    unit_of_measurement: "W"
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+    web_server:
+      sorting_group_id: sg_timers
+  - platform: template
+    name: "Expected load delay"
+    id: expected_load_delay
+    min_value: 1
+    max_value: 240
+    step: 1
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 5
+    web_server:
+      sorting_group_id: sg_timers
+  # Network observer (target in "Watchdog target"): failed pings in a row (one ping per 30 s) before "network lost".
+  - platform: template
+    name: "Watchdog fails"
+    id: wd_fails
+    min_value: 1
+    max_value: 20
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 5
+    web_server:
+      sorting_group_id: sg_network
+  # Separate-modem network guard: relay off time of one modem power cycle.
+  - platform: template
+    name: "Modem off time"
+    id: modem_off_time
+    min_value: 10
+    max_value: 300
+    step: 1
+    unit_of_measurement: "s"
+    optimistic: true
+    restore_value: true
+    initial_value: 30
+    web_server:
+      sorting_group_id: sg_network
+  # Appliance health: alert when each of the last two complete days is this much above the mean of the 7
+  # eligible days before them, and by at least the floor.
+  - platform: template
+    name: "Health threshold"
+    id: health_pct
+    min_value: 10
+    max_value: 200
+    step: 5
+    unit_of_measurement: "%"
+    optimistic: true
+    restore_value: true
+    initial_value: 30
+    web_server:
+      sorting_group_id: sg_timers
+  - platform: template
+    name: "Health floor"
+    id: health_floor
+    min_value: 0.05
+    max_value: 50
+    step: 0.05
+    unit_of_measurement: "kWh"
+    optimistic: true
+    restore_value: true
+    initial_value: 0.2
+    web_server:
+      sorting_group_id: sg_timers
+  # Runtime calibration, saved in plug_cal_v1: gains 0.90-1.10 on the meter readings (the power gain also on
+  # the energy pulses), an offset on the temperature. Changed only with the relay off; a refused change
+  # springs back. Each change starts a new energy segment in the history (flag 4); totals stay.
+  - platform: template
+    name: "Voltage gain"
+    id: cal_voltage_gain
+    min_value: 0.9
+    max_value: 1.1
+    step: 0.0005
+    mode: box
+    update_interval: never
+    lambda: return plugext::P().cal.gv;
+    set_action:
+      - lambda: plugext::cal_edit(plogic::CalField::V, x);
+    entity_category: config
+    web_server:
+      sorting_group_id: sg_settings
+  - platform: template
+    name: "Current gain"
+    id: cal_current_gain
+    min_value: 0.9
+    max_value: 1.1
+    step: 0.0005
+    mode: box
+    update_interval: never
+    lambda: return plugext::P().cal.gi;
+    set_action:
+      - lambda: plugext::cal_edit(plogic::CalField::I, x);
+    entity_category: config
+    web_server:
+      sorting_group_id: sg_settings
+  - platform: template
+    name: "Power gain"
+    id: cal_power_gain
+    min_value: 0.9
+    max_value: 1.1
+    step: 0.0005
+    mode: box
+    update_interval: never
+    lambda: return plugext::P().cal.gp;
+    set_action:
+      - lambda: plugext::cal_edit(plogic::CalField::P, x);
+    entity_category: config
+    web_server:
+      sorting_group_id: sg_settings
+  - platform: template
+    name: "Temperature offset"
+    id: cal_temp_offset
+    min_value: -10
+    max_value: 10
+    step: 0.1
+    unit_of_measurement: "°C"
+    mode: box
+    update_interval: never
+    lambda: return plugext::P().cal.toff;
+    set_action:
+      - lambda: plugext::cal_edit(plogic::CalField::T, x);
+    entity_category: config
+    web_server:
+      sorting_group_id: sg_settings
+
+# Schedule times (local), with seconds always zero. Edited freely; they act after "Apply schedule".
+datetime:
+  - platform: template
+    type: time
+    name: "Schedule on time"
+    id: sched_on_time
+    optimistic: true
+    restore_value: true
+    initial_value: "08:00:00"
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    type: time
+    name: "Schedule off time"
+    id: sched_off_time
+    optimistic: true
+    restore_value: true
+    initial_value: "20:00:00"
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    type: time
+    name: "Schedule 2 on time"
+    id: sched2_on_time
+    optimistic: true
+    restore_value: true
+    initial_value: "08:00:00"
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    type: time
+    name: "Schedule 2 off time"
+    id: sched2_off_time
+    optimistic: true
+    restore_value: true
+    initial_value: "20:00:00"
+    web_server:
+      sorting_group_id: sg_schedules
+  # Night mode: the LED stays off from "Night start" to "Night end" (local, minute steps; a fault still shows).
+  - platform: template
+    type: time
+    name: "Night start"
+    id: night_start
+    optimistic: true
+    restore_value: true
+    initial_value: "22:00:00"
+    web_server:
+      sorting_group_id: sg_settings
+  - platform: template
+    type: time
+    name: "Night end"
+    id: night_end
+    optimistic: true
+    restore_value: true
+    initial_value: "07:00:00"
+    web_server:
+      sorting_group_id: sg_settings
+
+text:
+  # Network observer target, IPv4 (empty = off). The plug and the target share one access point, so a failed ping
+  # cannot tell a hung router from a lost radio: after the set number of failed pings one "network lost" alert,
+  # on the next answer one "network back" alert. It never switches the relay. 5 min after boot.
+  - platform: template
+    name: "Watchdog target"
+    id: wd_target
+    mode: text
+    max_length: 15
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_network
+    on_value:
+      - lambda: plugext::net_config_changed_(true);
+  # Separate-modem network guard: the modem's own LAN address and two probe hosts reached through the modem
+  # (IPv4). "Watchdog target" is the LAN control host (a host on the LAN that does not depend on the modem).
+  - platform: template
+    name: "Modem address"
+    id: net_modem
+    mode: text
+    max_length: 15
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_network
+    on_value:
+      - lambda: plugext::net_config_changed_(true);
+  - platform: template
+    name: "Probe 1"
+    id: net_probe1
+    mode: text
+    max_length: 15
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_network
+    on_value:
+      - lambda: plugext::net_config_changed_(true);
+  - platform: template
+    name: "Probe 2"
+    id: net_probe2
+    mode: text
+    max_length: 15
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_network
+    on_value:
+      - lambda: plugext::net_config_changed_(true);
+  # Name of this plug in alert titles (empty: "Shelly Plug M Gen3", with the unit ID on a new unit). Not exported.
+  - platform: template
+    name: "Plug alias"
+    id: plug_alias
+    mode: text
+    max_length: 20
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_settings
+
+text_sensor:
+  - platform: template
+    name: "Watchdog status"
+    id: wd_status
+    update_interval: 10s
+    lambda: return plugext::wd().status;
+    web_server:
+      sorting_group_id: sg_network
+  - platform: template
+    name: "Network guard"
+    id: net_status
+    update_interval: 10s
+    lambda: return plugext::net_text();
+    web_server:
+      sorting_group_id: sg_network
+  - platform: template
+    name: "Appliance health"
+    id: health_state
+    update_interval: 60s
+    lambda: return plugext::health_text();
+    web_server:
+      sorting_group_id: sg_timers
+  # Self-check after an update (running, passed, failed with the reason).
+  - platform: template
+    name: "Update check"
+    id: upd_state
+    update_interval: 10s
+    lambda: return plugext::upd_text();
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: template
+    name: "Unit ID"
+    id: unit_id
+    update_interval: never
+    lambda: return std::string(plugext::U().name);
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  # Why is it off: the last relay request and its decision, what blocks an ON by hand now, the saved last trip.
+  - platform: template
+    name: "Last request"
+    id: last_request
+    update_interval: 2s
+    lambda: return plugext::last_request_text();
+    web_server:
+      sorting_group_id: sg_control
+  - platform: template
+    name: "Block reason"
+    id: block_reason
+    update_interval: 2s
+    lambda: return plugext::block_reason_text();
+    web_server:
+      sorting_group_id: sg_control
+  # When an ON by hand would be accepted next ("now", "in 42 s (minimum off time)", "after Reset trip", ...).
+  - platform: template
+    name: "Next eligible ON"
+    id: next_on
+    update_interval: 2s
+    lambda: return plugext::next_on_text();
+    web_server:
+      sorting_group_id: sg_control
+  - platform: template
+    name: "Inputs"
+    id: inputs_state
+    update_interval: 2s
+    lambda: return plugext::inputs_text();
+    web_server:
+      sorting_group_id: sg_control
+  # The earliest deadline that opens the relay (timer, auto-off, scheduled stop), else a timed ON or a power cycle
+  # return, with the time left.
+  - platform: template
+    name: "Timer"
+    id: timer_state
+    update_interval: 5s
+    lambda: return plugext::timer_text();
+    web_server:
+      sorting_group_id: sg_timers
+  - platform: template
+    name: "Last trip"
+    id: last_trip
+    update_interval: 10s
+    lambda: return plugext::last_trip_text();
+    web_server:
+      sorting_group_id: sg_protection
+  - platform: template
+    name: "Next schedule event"
+    id: next_sched
+    update_interval: 10s
+    lambda: return plugext::next_event_text();
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    name: "Clock"
+    id: clock_state
+    update_interval: 10s
+    lambda: return plugext::clock_text();
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    name: "Last time sync"
+    id: last_sync
+    update_interval: 60s
+    lambda: return plugext::last_sync_text();
+    web_server:
+      sorting_group_id: sg_schedules
+  # Whether the schedule settings on the page are the applied ones.
+  - platform: template
+    name: "Schedule state"
+    id: sched_state
+    update_interval: 10s
+    lambda: return plugext::sched_state_text();
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    name: "Peak power time"
+    id: peak_time
+    update_interval: 60s
+    lambda: return plugext::peak_time_text();
+    web_server:
+      sorting_group_id: sg_energy
+  # Time of the last energy checkpoint (lost energy after a restart is at most the time since then).
+  - platform: template
+    name: "Last checkpoint"
+    id: last_checkpoint
+    update_interval: 60s
+    lambda: return plugext::checkpoint_text();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Firmware build"
+    id: fw_build
+    update_interval: never
+    lambda: return plugext::build_text();
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  # Partition table in flash, "label@offset+size:type/subtype/flags" (hex) per entry: compared by scripts/verify.sh
+  # after a flash.
+  - platform: template
+    name: "Partition layout"
+    id: part_layout
+    update_interval: never
+    lambda: return plugext::partition_text();
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: debug
+    reset_reason:
+      name: "Reset reason"
+      id: reset_reason
+      web_server:
+        sorting_group_id: sg_diag
+  # Diagnostics: IP address and ESPHome version; no SSID or BSSID.
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"
+      id: ip_addr
+      web_server:
+        sorting_group_id: sg_diag
+  - platform: version
+    name: "ESPHome version"
+    id: esphome_version
+    hide_timestamp: true
+    web_server:
+      sorting_group_id: sg_diag
+
+select:
+  # Relay state when the power returns: Last state (the wanted state before the power loss), On at every power
+  # return, or Off (default). Applied only after a power-on reset; a software restart brings back the state before
+  # it, a crash leaves the relay off, and so does a reset during a timed run or a power cycle. The option order is the saved order of the previous
+  # image (Restore, On, Off), so a saved choice keeps its meaning.
+  - platform: template
+    name: "Power-on state"
+    id: power_on_state
+    options: ["Last state", "On at every power return", "Off"]
+    initial_option: "Off"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_control
+  # Days schedule 1 and schedule 2 start on (an overnight off time belongs to the day of its on time).
+  - platform: template
+    name: "Schedule days"
+    id: sched_days
+    options: ["Every day", "Mon-Fri", "Sat-Sun"]
+    initial_option: "Every day"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    name: "Schedule 2 days"
+    id: sched2_days
+    options: ["Every day", "Mon-Fri", "Sat-Sun"]
+    initial_option: "Every day"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    name: "Timer action"
+    id: timer_action
+    options: ["Timed ON", "Timed OFF"]
+    initial_option: "Timed OFF"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_timers
+  # Network. Off. Shared AP monitor: the plug and the router share one access point, so only alerts
+  # (Watchdog target, Watchdog fails). Separate modem: the plug powers a modem behind a separate router; one round of
+  # pings per 30 s (Watchdog target as the LAN control host, Modem address, Probe 1, Probe 2). A modem power cycle
+  # needs the LAN control host answering and the modem and both probes failing for 10 min (20 rounds), 5 min of
+  # healthy operation before, "Network cycle permission", a valid clock and no lockout: one attempt per outage, two
+  # per 24 h, then a lockout until "Reset network lockout". Probes failing with the modem answering: alert only.
+  - platform: template
+    name: "Network mode"
+    id: net_mode
+    options: ["Off", "Shared AP monitor", "Separate modem"]
+    initial_option: "Shared AP monitor"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: sg_network
+    on_value:
+      - lambda: plugext::net_config_changed_(true);
+
+script:
+  # Used by the alert sender in plug_ext.h (the http_request block keeps its TLS settings).
+  - id: start_ext
+    parameters:
+      gotify_url: string
+      gotify_ca: string
+      action_url: string
+    then:
+      - lambda: plugext::setup(gotify_url.c_str(), gotify_ca.c_str(), action_url.c_str());
 
 button:
-  - platform: restart
+  # Restart through plugext::request_restart(): refused on a storage fault (a protective change still in RAM only
+  # would be lost); the relay may be on.
+  - platform: template
     name: "Restart"
     id: restart_button
+    device_class: restart
+    on_press:
+      - lambda: plugext::request_restart();
     entity_category: config
+    web_server:
+      sorting_group_id: sg_settings
+  # Relay off for "Cycle off time" and back on; only from on. Any OFF, a trip, "Cancel pending ON" or a restart
+  # cancels the return (a restart leaves the relay off).
+  - platform: template
+    name: "Power cycle once"
+    id: power_cycle_btn
+    on_press:
+      - lambda: plugext::power_cycle();
+    web_server:
+      sorting_group_id: sg_control
+  # Clears the trip latch; only with the relay off, inputs ready, no cut-off and the temperature 10 C below
+  # its limit. The relay stays off; switching on is a separate request.
+  - platform: template
+    name: "Reset trip"
+    id: reset_trip_btn
+    on_press:
+      - lambda: plugext::reset_trip();
+    web_server:
+      sorting_group_id: sg_protection
+  # Cancels a timed ON, a power cycle return, the power-on ON and a voltage recovery; the relay stays off.
+  - platform: template
+    name: "Cancel pending ON"
+    id: cancel_pending_btn
+    on_press:
+      - lambda: plugext::cancel_pending_on();
+    web_server:
+      sorting_group_id: sg_control
+  - platform: template
+    name: "Timer start"
+    id: timer_start_btn
+    on_press:
+      - lambda: plugext::timer_start();
+    web_server:
+      sorting_group_id: sg_timers
+  # Cancels the one-shot timer only (never auto-off).
+  - platform: template
+    name: "Timer cancel"
+    id: timer_cancel_btn
+    on_press:
+      - lambda: plugext::timer_cancel();
+    web_server:
+      sorting_group_id: sg_timers
+  # Validates the schedule settings on the page and makes them the applied set; an invalid set is refused (reason in
+  # "Schedule state"). Applying acts on nothing at once: only later events.
+  - platform: template
+    name: "Apply schedule"
+    id: apply_schedule_btn
+    on_press:
+      - lambda: plugext::apply_schedule();
+    web_server:
+      sorting_group_id: sg_schedules
+  - platform: template
+    name: "Reset calibration"
+    id: cal_reset_btn
+    on_press:
+      - lambda: plugext::cal_reset();
+    entity_category: config
+    web_server:
+      sorting_group_id: sg_settings
+  # Clears the appliance health baseline and the learned expected load (after a new appliance is plugged in).
+  - platform: template
+    name: "Relearn appliance"
+    id: relearn_btn
+    on_press:
+      - lambda: plugext::relearn_appliance();
+    web_server:
+      sorting_group_id: sg_timers
+  - platform: template
+    name: "Reset network lockout"
+    id: net_reset_btn
+    on_press:
+      - lambda: plugext::net_reset_lockout();
+    web_server:
+      sorting_group_id: sg_network
+  # LED blinks magenta for 15 s to find this plug; no relay action.
+  - platform: template
+    name: "Identify"
+    id: identify_btn
+    on_press:
+      - lambda: plugext::identify();
+    web_server:
+      sorting_group_id: sg_control
 
 uart:
   id: bl0942_uart
@@ -542,6 +1637,8 @@ uart:
 
 sensor:
   # Reference values measured on one unit (free-shelly-ota issue #122); compare with a reference meter.
+  # Each poll publishes voltage, current, power, energy and frequency in this order; plug_ext.h takes V, I and W of
+  # one poll as a meter frame and the energy as the pulse counter.
   - platform: bl0942
     uart_id: bl0942_uart
     update_interval: 2s
@@ -549,23 +1646,52 @@ sensor:
     current_reference: 249839.95
     power_reference: 553.98
     energy_reference: 4754.98
+    # Runtime calibration: the references above stay the nominal values (gain 1).
     voltage:
       name: "Voltage"
       id: voltage
+      filters:
+        - lambda: return x * plugext::P().cal.gv;
+      # Meter frame, and power quality: min and max of every sampled reading for the 1 min sensors; sags and surges
+      # counted on entry with 2 V hysteresis, the in-progress flags saved with the counters (one excursion across a
+      # restart counts once).
       on_value:
-        - lambda: id(meter_last_ms) = millis();
+        - lambda: plugext::on_voltage(x);
+      web_server:
+        sorting_group_id: sg_energy
     current:
       name: "Current"
       id: current
+      filters:
+        - lambda: return x * plugext::P().cal.gi;
+      on_value:
+        - lambda: plugext::on_current(x);
+      web_server:
+        sorting_group_id: sg_energy
+    # Every frame: cut-offs, voltage recovery, standby off, power alert, done alert, load while off, peak power.
     power:
       name: "Power"
       id: power
+      filters:
+        - lambda: return x * plugext::P().cal.gp;
+      on_value:
+        - lambda: plugext::on_power(x);
+      web_server:
+        sorting_group_id: sg_energy
     energy:
       name: "Energy since restart"
       id: energy
+      on_value:
+        - lambda: plugext::on_energy(x);
+      web_server:
+        sorting_group_id: sg_energy
     frequency:
       name: "Frequency"
       id: frequency
+      web_server:
+        sorting_group_id: sg_energy
+  # Energy totals from the lifetime meter pulse counter (wrap and reset of the meter counter handled), with saved
+  # day and month keys. Cost: each pulse step at the tariff of that moment.
   - platform: template
     name: "Energy total"
     id: energy_total
@@ -574,22 +1700,30 @@ sensor:
     state_class: total_increasing
     accuracy_decimals: 3
     update_interval: 10s
-    lambda: |-
-      if (!id(energy_base_set)) {
-        float saved = id(energy_saved);
-        id(energy_base) = isnan(saved) ? 0.0f : saved;
-        id(energy_base_set) = true;
-        ESP_LOGI("energy", "energy total continues from %.3f kWh", id(energy_base));
-      }
-      return id(energy_base) + id(energy).state;
-  - platform: total_daily_energy
+    lambda: return plugext::kwh_total();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
     name: "Energy today"
     id: energy_today
-    power_id: power
     unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
     accuracy_decimals: 3
-    filters:
-      - multiply: 0.001
+    update_interval: 60s
+    lambda: return plugext::kwh_today();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Energy yesterday"
+    id: energy_yesterday
+    unit_of_measurement: kWh
+    device_class: energy
+    accuracy_decimals: 3
+    update_interval: 60s
+    lambda: return plugext::kwh_yesterday();
+    web_server:
+      sorting_group_id: sg_energy
   - platform: template
     name: "Energy this month"
     id: energy_month
@@ -598,14 +1732,82 @@ sensor:
     state_class: total_increasing
     accuracy_decimals: 3
     update_interval: 60s
-    lambda: |-
-      if (isnan(id(energy_total).state) || isnan(id(energy_month_start))) return {};
-      float m = id(energy_total).state - id(energy_month_start);
-      return m > 0.0f ? m : 0.0f;
+    lambda: return plugext::kwh_month();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Energy last month"
+    id: energy_last_month
+    unit_of_measurement: kWh
+    device_class: energy
+    accuracy_decimals: 3
+    update_interval: 60s
+    lambda: return plugext::kwh_last_month();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Peak power today"
+    id: peak_power_today
+    unit_of_measurement: W
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return plugext::P().acct.c.peak_w;
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Peak temperature today"
+    id: peak_temp_today
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return plugext::P().acct.x.peak_t;
+    web_server:
+      sorting_group_id: sg_energy
+  # Energy counted while the clock was not valid: no tariff is known, so it has no cost.
+  - platform: template
+    name: "Unpriced energy"
+    id: energy_unpriced
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    update_interval: 60s
+    lambda: return plugext::kwh_unpriced();
+    web_server:
+      sorting_group_id: sg_energy
+  # Apparent power V x I and power factor W / VA (signed) of the latest frame; empty below 5 VA, for a ratio above
+  # 1.05 or without fresh frames.
+  - platform: template
+    name: "Apparent power"
+    id: apparent_power
+    unit_of_measurement: VA
+    device_class: apparent_power
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: return plugext::apparent();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Power factor"
+    id: power_factor
+    device_class: power_factor
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 10s
+    lambda: return plugext::pf();
+    web_server:
+      sorting_group_id: sg_energy
   - platform: uptime
     name: "Uptime"
     id: uptime_s
     update_interval: 60s
+    web_server:
+      sorting_group_id: sg_diag
   - platform: template
     name: "Total runtime"
     id: total_runtime
@@ -614,26 +1816,378 @@ sensor:
     state_class: total_increasing
     accuracy_decimals: 0
     update_interval: 60s
-    lambda: |-
-      if (!id(runtime_base_set)) {
-        id(runtime_base) = id(runtime_saved);
-        id(runtime_base_set) = true;
-      }
-      return id(runtime_base) + id(uptime_s).state;
+    lambda: return (float) plugext::P().acct.c.runtime_s;
+    web_server:
+      sorting_group_id: sg_energy
+  # Seconds with the relay commanded on, and with the load above "Done running power" (fresh frames only).
+  - platform: template
+    name: "Relay on time"
+    id: relay_on_time
+    unit_of_measurement: s
+    device_class: duration
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) plugext::P().acct.c.relay_on_s;
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Load run time"
+    id: load_run_time
+    unit_of_measurement: s
+    device_class: duration
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) plugext::P().acct.c.load_run_s;
+    web_server:
+      sorting_group_id: sg_energy
+  # Commanded closes of the relay (one alert at 8000).
   - platform: template
     name: "Switching cycles"
     id: switching_cycles
     state_class: total_increasing
     accuracy_decimals: 0
     update_interval: 60s
-    lambda: return id(switch_cycles);
-  # NTC on GPIO1: 10 kOhm at 25 C, B 3950, measured resistor 10 kOhm downstream (free-shelly-ota issue #122).
+    lambda: return (float) plugext::P().ctrl.rec.closes;
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Cost total"
+    id: cost_total_sensor
+    unit_of_measurement: "EUR"
+    state_class: total_increasing
+    accuracy_decimals: 3
+    update_interval: 60s
+    lambda: return plugext::eur_total();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Cost today"
+    id: cost_today_sensor
+    unit_of_measurement: "EUR"
+    state_class: total_increasing
+    accuracy_decimals: 3
+    update_interval: 60s
+    lambda: return plugext::eur_today();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Cost this month"
+    id: cost_month_sensor
+    unit_of_measurement: "EUR"
+    state_class: total_increasing
+    accuracy_decimals: 3
+    update_interval: 60s
+    lambda: return plugext::eur_month();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Price now"
+    id: price_now
+    unit_of_measurement: "EUR/kWh"
+    accuracy_decimals: 5
+    update_interval: 60s
+    lambda: return plugext::P().price;
+    web_server:
+      sorting_group_id: sg_energy
+  # Sampled voltage excursions: every 60 s the window of trusted 2 s samples is taken; min and max of that window
+  # and the number of samples in it. An empty window gives unknown, never the previous value. Short transients
+  # between samples are not seen.
+  - platform: template
+    name: "Voltage samples 1m"
+    id: voltage_samples_1m
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return plugext::vwin_take();
+    on_value:
+      - component.update: voltage_min_1m
+      - component.update: voltage_max_1m
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Voltage min 1m"
+    id: voltage_min_1m
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    lambda: return plugext::vwin_last().mn;
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Voltage max 1m"
+    id: voltage_max_1m
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    lambda: return plugext::vwin_last().mx;
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Voltage sags"
+    id: voltage_sags
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return plugext::P().vq.r.sags;
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Voltage surges"
+    id: voltage_surges
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return plugext::P().vq.r.surges;
+    web_server:
+      sorting_group_id: sg_energy
+  # Alert queue: entries waiting (or retrying) and alerts given up since boot.
+  - platform: template
+    name: "Alerts queued"
+    id: alerts_queued
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return (float) plugext::P().alerts.count();
+    web_server:
+      sorting_group_id: sg_network
+  - platform: template
+    name: "Alerts dropped"
+    id: alerts_dropped
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return (float) plugext::P().alerts.dropped;
+    web_server:
+      sorting_group_id: sg_network
+  # 2xx answers without a message id: delivery not confirmed.
+  - platform: template
+    name: "Alerts unconfirmed"
+    id: alerts_unconfirmed
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return (float) plugext::P().alerts.uncertain;
+    web_server:
+      sorting_group_id: sg_network
+  # Age of the oldest queued alert (0 = none queued): a queue that drains keeps this low.
+  - platform: template
+    name: "Oldest alert age"
+    id: alerts_oldest
+    unit_of_measurement: s
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return plugext::alert_oldest_age();
+    web_server:
+      sorting_group_id: sg_network
+  # Event counters for the server, saved: a short trip or outage between two scrapes still counts.
+  - platform: template
+    name: "Trip count"
+    id: trip_count
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return (float) plugext::P().cnt.trips;
+    web_server:
+      sorting_group_id: sg_protection
+  - platform: template
+    name: "Network lost count"
+    id: net_lost_count
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return (float) plugext::P().cnt.net_lost;
+    web_server:
+      sorting_group_id: sg_network
+  - platform: template
+    name: "Modem cycles"
+    id: net_cycle_count
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return (float) plugext::P().cnt.net_cycles;
+    web_server:
+      sorting_group_id: sg_network
+  # Median of the learned run minima (empty until 3 runs are learned).
+  - platform: template
+    name: "Learned load"
+    id: learned_load
+    unit_of_measurement: W
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return plugext::learned_load();
+    web_server:
+      sorting_group_id: sg_timers
+  # 1 running, 2 passed, 3 failed (0: none).
+  - platform: template
+    name: "Update check state"
+    id: upd_state_num
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: return (float) (int) plugext::P().upd_now;
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  # How this boot started (0 power-on, 1 software restart, 2 crash, watchdog, brownout or other), and
+  # seconds since the last checkpoint that reached flash.
+  - platform: template
+    name: "Boot kind"
+    id: boot_kind
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) (int) plugext::P().boot_kind;
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: template
+    name: "Checkpoint age"
+    id: cp_age
+    unit_of_measurement: s
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return plugext::checkpoint_age();
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  # NVS entries; history slots pause below 32 free entries.
+  - platform: template
+    name: "NVS used entries"
+    id: nvs_used
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'return plugext::P().nvs_known ? (float) plugext::P().nvs_used : NAN;'
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: template
+    name: "NVS free entries"
+    id: nvs_free
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: 'return plugext::P().nvs_known ? (float) plugext::P().nvs_free : NAN;'
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: wifi_info
+    channel:
+      name: "Wi-Fi channel"
+      id: wifi_channel
+      web_server:
+        sorting_group_id: sg_network
+  - platform: wifi_signal
+    name: "Wi-Fi signal"
+    id: wifi_rssi
+    update_interval: 60s
+    web_server:
+      sorting_group_id: sg_network
+  - platform: debug
+    free:
+      name: "Free heap"
+      id: heap_free
+      web_server:
+        sorting_group_id: sg_diag
+    block:
+      name: "Largest free block"
+      id: heap_block
+      web_server:
+        sorting_group_id: sg_diag
+    loop_time:
+      name: "Loop time"
+      id: loop_time
+      web_server:
+        sorting_group_id: sg_diag
+  # Longest loop and lowest free task stack since boot (loop, SSH, web server, alerts, ping; per task in
+  # /state.json), sampled every 30 s.
+  - platform: template
+    name: "Longest loop"
+    id: loop_max
+    unit_of_measurement: ms
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) plugext::P().diag.loop_max_ms;
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: template
+    name: "Lowest task stack"
+    id: stack_min
+    unit_of_measurement: B
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return plugext::diag_stack_min();
+    web_server:
+      sorting_group_id: sg_diag
+  # Input readiness: age of the last meter frame and of the last valid temperature, and meter frame
+  # gaps above 3 s since boot.
+  - platform: template
+    name: "Meter sample age"
+    id: meter_age
+    unit_of_measurement: s
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: return plugext::meter_age();
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: template
+    name: "Temperature sample age"
+    id: temp_age
+    unit_of_measurement: s
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: return plugext::temp_age();
+    web_server:
+      sorting_group_id: sg_diag
+  - platform: template
+    name: "Meter gaps"
+    id: meter_gaps
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) plugext::P().in.gaps;
+    web_server:
+      sorting_group_id: sg_diag
+  # History: share of the last 48 hours with data, and missing buckets in all series.
+  - platform: template
+    name: "History coverage"
+    id: hist_coverage
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return plugext::hist_ns::coverage();
+    web_server:
+      sorting_group_id: sg_energy
+  - platform: template
+    name: "Missing intervals"
+    id: hist_missing
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) plugext::hist_ns::missing();
+    web_server:
+      sorting_group_id: sg_energy
+  # NTC on GPIO1: 10 kOhm at 25 C, B 3950, measured resistor 10 kOhm downstream (free-shelly-ota issue #122). A reading
+  # from an ADC voltage outside 0.05-2.45 V (open or shorted sensor, or the end of the ADC range) is rejected.
   - platform: adc
     id: ntc_adc
     name: "NTC voltage"
     pin: GPIO1
     attenuation: 12db
     update_interval: 10s
+    web_server:
+      sorting_group_id: sg_diag
   - platform: resistance
     id: ntc_resistance
     sensor: ntc_adc
@@ -648,6 +2202,12 @@ sensor:
       b_constant: 3950
       reference_temperature: 25°C
       reference_resistance: 10kΩ
+    filters:
+      - lambda: return x + plugext::P().cal.toff;
+    on_value:
+      - lambda: plugext::on_temperature(x);
+    web_server:
+      sorting_group_id: sg_protection
 
 output:
   - platform: ledc
@@ -663,6 +2223,8 @@ output:
     pin: GPIO19
     inverted: true
 
+# The LED is set by plugext::tick_fast() only (priority: identify, fault, network status, night mode, load
+# colour); a change by hand stays until that picture changes.
 light:
   - platform: rgb
     id: led
@@ -670,173 +2232,52 @@ light:
     red: led_red
     green: led_green
     blue: led_blue
+    web_server:
+      sorting_group_id: sg_settings
 
 interval:
-  # Save the energy total every 5 minutes; a restart loses at most the last 5 minutes.
+  # SSH relay requests, rejected number values, saved sag/surge record, LED.
+  - interval: 100ms
+    then:
+      - lambda: plugext::tick_fast();
+  # Cut-offs (also without new frames), power-on state, timers, power cycle return, end of a scheduled run, runtime,
+  # network observer, alerts.
+  - interval: 1s
+    then:
+      - lambda: plugext::tick_1s();
+  # Schedules, day and month rollover, history, decision log and alert copies.
+  - interval: 10s
+    then:
+      - lambda: plugext::tick_10s();
+  # Energy, cost and runtime checkpoint: saved when changed (energy or cost), or with 15 min of unsaved runtime;
+  # also at a day or month rollover and on shutdown. A restart loses at most 5 min of energy and cost.
   - interval: 5min
     then:
-      - lambda: |-
-          if (!id(energy_base_set)) return;
-          float total = id(energy_base) + id(energy).state;
-          if (fabsf(total - id(energy_saved)) > 0.0005f) id(energy_saved) = total;
-  # Monthly total: start a new month at the first valid time after the month changed, also after downtime.
-  - interval: 60s
-    then:
-      - lambda: |-
-          auto now = id(ntp_time).now();
-          if (!now.is_valid() || !id(energy_base_set) || isnan(id(energy_total).state)) return;
-          int key = now.year * 12 + now.month;
-          if (id(energy_month_key) == 0) {
-            id(energy_month_key) = key;
-            if (isnan(id(energy_month_start))) id(energy_month_start) = id(energy_total).state;
-            return;
-          }
-          if (id(energy_month_key) != key) {
-            id(energy_month_start) = id(energy_total).state;
-            id(energy_month_key) = key;
-            ESP_LOGI("energy", "new month: monthly total starts at %.3f kWh", id(energy_month_start));
-          }
-  # Save the total runtime every 15 minutes.
-  - interval: 15min
-    then:
-      - lambda: |-
-          if (!id(runtime_base_set)) return;
-          id(runtime_saved) = id(runtime_base) + id(uptime_s).state;
-  # LED: off in night mode; load colour while the relay is on (green 0 %, yellow 50 %, red 100 % of the power limit);
-  # with the relay off only a status colour when the network is down (blue blink on the fallback access point,
-  # red blink without Wi-Fi). Otherwise the LED is left as it is.
-  - interval: 500ms
-    then:
-      - lambda: |-
-          auto now = id(ntp_time).now();
-          int hour = now.hour;
-          int start = (int) id(night_start_hour).state;
-          int end = (int) id(night_end_hour).state;
-          bool night = id(night_mode).state && now.is_valid() &&
-                       (start <= end ? (hour >= start && hour < end) : (hour >= start || hour < end));
-          auto call = id(led).make_call();
-          if (night) {
-            if (id(led).remote_values.is_on()) {
-              call.set_state(false);
-              call.perform();
-            }
-            return;
-          }
-          if (id(relay).state) {
-            float limit = id(power_limit).state;
-            if (!(limit > 0.0f) || isnan(id(power).state)) return;
-            float p = id(power).state / limit;
-            if (p < 0.0f) p = 0.0f;
-            if (p > 1.0f) p = 1.0f;
-            float r = (p <= 0.5f) ? p / 0.5f : 1.0f;
-            float g = (p <= 0.5f) ? 1.0f : 1.0f - (p - 0.5f) / 0.5f;
-            auto &v = id(led).remote_values;
-            if (v.is_on() && fabsf(v.get_red() - r) < 0.05f && fabsf(v.get_green() - g) < 0.05f) return;
-            call.set_rgb(r, g, 0.0f);
-            call.set_brightness(0.5f);
-            call.set_transition_length(0);
-            call.perform();
-            return;
-          }
-          bool ap = wifi::global_wifi_component->is_ap_active();
-          bool lost = !wifi::global_wifi_component->is_connected();
-          if (!ap && !lost) {
-            if (id(led_status_shown)) {
-              id(led_status_shown) = false;
-              call.set_state(false);
-              call.set_transition_length(0);
-              call.perform();
-            }
-            return;
-          }
-          id(led_status_shown) = true;
-          if ((millis() % 2000UL) < (ap ? 1000UL : 500UL)) {
-            if (ap) {
-              call.set_rgb(0.0f, 0.0f, 1.0f);
-            } else {
-              call.set_rgb(1.0f, 0.0f, 0.0f);
-            }
-            call.set_brightness(0.5f);
-          } else {
-            call.set_state(false);
-          }
-          call.set_transition_length(0);
-          call.perform();
-  # Daily schedule: acts once on each on and off time; manual changes in between stay. An event missed while the
-  # plug was down is applied once after boot. Switching the schedule on or changing its times does not act at once.
-  - interval: 10s
-    then:
-      - lambda: |-
-          if (!id(schedule_enabled).state) {
-            id(sched_cfg) = -1;
-            return;
-          }
-          auto now = id(ntp_time).now();
-          if (!now.is_valid()) return;
-          int minutes = now.hour * 60 + now.minute;
-          int on = (int) id(sched_on_hour).state * 60 + (int) id(sched_on_minute).state;
-          int off = (int) id(sched_off_hour).state * 60 + (int) id(sched_off_minute).state;
-          if (on == off) return;
-          // The latest on or off time that has passed (today or yesterday), as an absolute minute.
-          int ago_on = (minutes - on + 1440) % 1440;
-          int ago_off = (minutes - off + 1440) % 1440;
-          int ev_kind = (ago_on <= ago_off) ? 0 : 1;
-          int ago = ev_kind == 0 ? ago_on : ago_off;
-          int ev = (int) ((now.timestamp / 60 - ago) * 2 + ev_kind);
-          int cfg = on * 1440 + off;
-          if (cfg != id(sched_cfg) || id(sched_last_event) == 0) {
-            id(sched_cfg) = cfg;
-            id(sched_last_event) = ev;
-            return;
-          }
-          // Up to 2 minutes of slack: the same event seen again one minute later is not a new one.
-          if (abs(ev - id(sched_last_event)) <= 4) return;
-          id(sched_last_event) = ev;
-          if (ev_kind == 0) {
-            id(relay).turn_on();
-            ESP_LOGI("schedule", "relay on (scheduled)");
-          } else {
-            id(relay).turn_off();
-            ESP_LOGI("schedule", "relay off (scheduled)");
-          }
-  # Power alert threshold (0 W = off) and voltage auto recovery.
-  - interval: 10s
-    then:
-      - lambda: |-
-          float threshold = id(alert_power_threshold).state;
-          if (threshold > 0.0f && !isnan(id(power).state) && id(power).state > threshold) {
-            if (!id(power_alert_latched)) {
-              id(power_alert_latched) = true;
-              char buf[120];
-              snprintf(buf, sizeof(buf), "Power %.0f W is above the alert threshold %.0f W", id(power).state, threshold);
-              id(send_alert).execute("Shelly Plug M Gen3: power", std::string(buf));
-            }
-          } else if (threshold <= 0.0f || id(power).state < 0.8f * threshold) {
-            id(power_alert_latched) = false;
-          }
-          if (!id(vfault_active) || !id(voltage_auto_recovery).state) return;
-          float v = id(voltage).state;
-          if (isnan(v) || v > id(voltage_limit_high).state || v < id(voltage_limit_low).state) {
-            id(vfault_clear_count) = 0;
-            return;
-          }
-          id(vfault_clear_count) = id(vfault_clear_count) + 1;
-          if (id(vfault_clear_count) < 3) return;
-          id(vfault_active) = false;
-          if (id(vfault_prev)) {
-            id(relay).turn_on();
-            ESP_LOGI("protect", "voltage in range for 30 s: relay on (auto recovery)");
-            id(send_alert).execute("Shelly Plug M Gen3: voltage recovered", std::string("Relay on: voltage back in range"));
-          }
+      - lambda: plugext::tick_5min();
 
+# Login, keys and host key are the unit's provisioned ones (set at boot by plug_ext.h); without a provisioned host key
+# the plug generates one and keeps it. A unit without a provisioned login accepts nobody.
 ssh_console:
-  username: ${ssh_user}
-  password: !secret ssh_password
-  host_key: !secret ssh_host_key
-  authorized_keys: !secret ssh_authorized_keys
+  id: ssh
   relay: relay
+  # The console's relay command is decided in the main loop like any other user request.
+  relay_request: !lambda "return plugext::ssh_relay(action, age_ms);"
   led: led
   voltage: voltage
   current: current
   power: power
   ntc: ntc_temperature
+  # Printed by "status": why the relay is off, inputs, timers, clock, network. Read-only "events", "alerts" and
+  # "history" commands are added by plug_ext.h.
+  status_texts:
+    - last_request
+    - block_reason
+    - next_on
+    - last_trip
+    - inputs_state
+    - timer_state
+    - clock_state
+    - last_sync
+    - next_sched
+    - sched_state
+    - wd_status
