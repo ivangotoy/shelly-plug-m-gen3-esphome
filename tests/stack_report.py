@@ -6,13 +6,20 @@
 # bytes and qualifiers: no path, no source text. A function without a line was inlined into its caller.
 # The web server task stack is the one the generated web_server_idf.cpp sets (config.stack_size); a frame that runs
 # on that task and is larger than the stack minus 1500 B fails the build. A dynamic frame (no compile-time bound) is
-# flagged.
-# Without an argument: the check against synthetic .su lines (one over the threshold must fail), in the host tests.
+# flagged. A frame of the SSH console code (SSHConsole members but the main-loop snapshot_, plugext::ssh_*) larger
+# than 1536 B or dynamic fails the build too (dynamic,bounded counts by its bytes).
+# Without an argument: the check against synthetic .su lines (one over the threshold must fail), in the host tests,
+# and the SSH task stack of work/components/ssh_console/ssh_console.cpp against the peak seen on the plug.
 # With the build directory and the generated src directory: the real report (exit 1 on a failure).
 from pathlib import Path
 import re, sys, tempfile
 
 RESERVE = 1500
+# SSH console task: no single frame of its code above SSH_FRAME, none without a compile-time bound. Its stack
+# (SSH_TASK_STACK_SIZE) keeps the peak seen on the plug (12204 B used of 12288 B, 84 B left) plus SSH_HEADROOM.
+SSH_FRAME = 1536
+SSH = r'(?:^|::)(?:SSHConsole::(?!snapshot_$)\w+|plugext::ssh_\w+)$'
+SSH_PEAK, SSH_HEADROOM = 12204, 2048
 # Functions that run on the web server task (httpd): the gate applies to them.
 HTTPD = [
     r'(?:SettingsHandler|HistoryHandler|UploadRefuse)::\w+',
@@ -23,13 +30,16 @@ HTTPD = [
     r'DecisionLog::write_json',
     r'hist_ns::(?:write_json|write_buckets_)',
 ]
-# Watched on other tasks (loop: the web jobs; SSH console task): reported, not gated.
+# Watched on other tasks (loop: the web jobs; SSH console task): reported, not gated by the web server stack (the
+# SSH console frames have their own budget, SSH_FRAME).
 OTHER = [
     r'plugext::(?:state_json_|settings_export_|settings_import_|trip_trace_json_)',
     r'SSHConsole::(?:run_line_|cmd_\w+)',
 ]
-# Must have a frame of their own (virtual, never inlined away): without them the .su files are not the project's.
-REQUIRED = ['SettingsHandler::handleRequest', 'HistoryHandler::handleRequest', 'PrometheusHandler::handleRequest']
+# Must have a frame of their own (virtual, or a console callback whose address is in SSHConsole::COMMANDS_, never
+# inlined away): without them the .su files are not the project's, or the SSH console sources were not measured.
+REQUIRED = ['SettingsHandler::handleRequest', 'HistoryHandler::handleRequest', 'PrometheusHandler::handleRequest',
+            'SSHConsole::cmd_status']
 
 
 def qualified(name):
@@ -94,6 +104,10 @@ def report(frames, stack):
         if not any(n.endswith(name) for n, _, _ in rows):
             lines.append(f'missing frame: {name}')
             ok = False
+    for n, b, q in rows:
+        if re.search(SSH, n) and (b > SSH_FRAME or q == 'dynamic'):
+            lines.append(f'SSH frame over budget or unbounded: {n} {b} {q} (limit {SSH_FRAME} B)')
+            ok = False
     for group, gated in [(HTTPD, True), (OTHER, False)]:
         for pat in group:
             hits = [r for r in rows if re.search(r'(?:^|::)' + pat + r'$', r[0])]
@@ -108,6 +122,13 @@ def report(frames, stack):
     for n, b, q in sorted(rows, key=lambda r: -r[1])[:15]:
         lines.append(f'  {n} {b} {q}{" DYNAMIC" if q == "dynamic" else ""}')
     return lines, ok
+
+
+def ssh_stack_floor_ok(root):
+    # The SSH task allocation of the component source (host tests only: the build check sees no work/ directory).
+    found = re.findall(r'^static const size_t SSH_TASK_STACK_SIZE = (\d+);$',
+                       (root / 'work/components/ssh_console/ssh_console.cpp').read_text(), re.M)
+    return len(found) == 1 and int(found[0]) - SSH_PEAK >= SSH_HEADROOM
 
 
 def collect(build):
@@ -135,7 +156,10 @@ def fixture_in(d):
             'AsyncWebServerRequest*)\t96\tstatic\n'
             'prometheus_handler.cpp:49:6:virtual void esphome::prometheus::PrometheusHandler::handleRequest('
             'esphome::web_server_idf::AsyncWebServerRequest*)\t160\tdynamic,bounded\n'
-            'ssh_console.cpp:363:6:void esphome::ssh_console::SSHConsole::run_line_(char*)\t3600\tstatic\n'
+            'ssh_console.cpp:363:6:void esphome::ssh_console::SSHConsole::run_line_(char*)\t32\tstatic\n'
+            'ssh_console.cpp:617:5:static int esphome::ssh_console::SSHConsole::cmd_status(void*, int, char**)'
+            '\t1072\tstatic\n'
+            'main.cpp:25:6:void plugext::settings_export_(std::string&)\t3600\tstatic\n'
             'main.cpp:30:6:std::string plugext::state_json_()\t200\tdynamic\n')
     (d / 'b/x/main.cpp.su').write_text(base)
     frames = collect(d / 'b')
@@ -149,8 +173,34 @@ def fixture_in(d):
          '_ZN7plugext' not in text),
         ('stack_fixture_dynamic_flag', 'state_json_ 200 dynamic DYNAMIC' in text and
          'handleRequest 160 dynamic,bounded\n' in text + '\n'),
-        ('stack_fixture_other_task_not_gated', 'other esphome::ssh_console::SSHConsole::run_line_ 3600' in text),
+        ('stack_fixture_other_task_not_gated', 'other plugext::settings_export_ 3600 static\n' in text + '\n'),
+        ('stack_ssh_task_stack_floor', ssh_stack_floor_ok(Path(__file__).resolve().parent.parent)),
     ]
+    # SSH console frames: one over 1536 B or one without a compile-time bound fails; 1536 B, a bounded dynamic frame
+    # and the status snapshot (built in the main loop) pass.
+    ssh = {
+        'over_budget': 'main.cpp:1231:13:void plugext::ssh_events(esphome::ssh_console::SSHConsole*)\t1537\tstatic\n',
+        'dynamic': 'ssh_console.cpp:617:5:static int esphome::ssh_console::SSHConsole::cmd_status(void*, int, char**)'
+                   '\t96\tdynamic\n',
+        'at_budget': 'ssh_console.cpp:617:5:static int esphome::ssh_console::SSHConsole::cmd_status(void*, int, char**)'
+                     '\t1536\tstatic\n'
+                     'main.cpp:1258:13:void plugext::ssh_history(esphome::ssh_console::SSHConsole*)\t1200\t'
+                     'dynamic,bounded\n'
+                     'ssh_console.cpp:148:6:void esphome::ssh_console::SSHConsole::snapshot_()\t2000\tstatic\n',
+    }
+    for case, extra in ssh.items():
+        (d / 'b/x/main.cpp.su').write_text(base + extra)
+        lines, ok = report(collect(d / 'b'), stack)
+        text = '\n'.join(lines)
+        if case == 'over_budget':
+            results.append(('stack_fixture_ssh_frame_over_budget_fails',
+                            not ok and 'SSH frame over budget or unbounded: plugext::ssh_events 1537 static' in text))
+        elif case == 'dynamic':
+            results.append(('stack_fixture_ssh_dynamic_frame_fails',
+                            not ok and 'SSH frame over budget or unbounded: esphome::ssh_console::SSHConsole::cmd_status 96 '
+                            'dynamic' in text))
+        else:
+            results.append(('stack_fixture_ssh_frame_at_budget_passes', ok and 'SSH frame over budget or unbounded' not in text))
     over = base + 'main.cpp:40:6:void plugext::web_job_(esphome::web_server_idf::AsyncWebServerRequest*, int, ' \
                   'std::string&&, uint64_t, const char*)\t3013\tstatic\n'
     (d / 'b/x/main.cpp.su').write_text(over)
@@ -160,6 +210,11 @@ def fixture_in(d):
     (d / 'b/x/main.cpp.su').write_text(base.replace('HistoryHandler', 'Other'))
     lines, ok = report(collect(d / 'b'), stack)
     results.append(('stack_fixture_missing_handler_fails', not ok))
+    # The SSH console sources without frames (not built with -fstack-usage): the SSH budget would pass unseen.
+    (d / 'b/x/main.cpp.su').write_text(''.join(l + '\n' for l in base.splitlines() if 'SSHConsole' not in l))
+    lines, ok = report(collect(d / 'b'), stack)
+    results.append(('stack_fixture_missing_ssh_frame_fails', not ok and 'missing frame: SSHConsole::cmd_status' in
+                    '\n'.join(lines)))
     (d / 'b/x/main.cpp.su').unlink()
     lines, ok = report(collect(d / 'b'), stack)
     results.append(('stack_fixture_no_su_fails', not ok))
@@ -185,5 +240,6 @@ stack = stack_size(sys.argv[2])
 lines, ok = report(collect(sys.argv[1]), stack)
 print('\n'.join(lines))
 if not ok:
-    sys.exit('FAIL stack report: a web server task frame is over the limit, or the project frames are missing')
+    sys.exit('FAIL stack report: a web server task frame is over the limit, an SSH frame is over its budget or '
+             'unbounded, or the project frames are missing')
 print('PASS stack report')

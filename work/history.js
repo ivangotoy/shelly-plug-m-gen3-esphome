@@ -1,7 +1,10 @@
 // History charts: power of the last hour (10 s means, since reboot), 48 hours, 62 days and 24 months from
-// GET /history.json?series=power|hour|day|month, one series at a time. Inline SVG only, no external resources.
+// GET /history.json?series=power|hour|day|month, one series at a time, and the last load steps and the energy of the
+// last completed minutes (power answer) as text. Inline SVG only, no external resources.
 // Loaded by web_server js_include on the main page (a section at the end) and by the GET /history page.
-// Missing buckets (the plug was off or had no valid time) are gaps, not zero; partial buckets are lighter.
+// Missing buckets (the plug was off or had no valid time) are gaps, not zero; partial buckets are lighter. A minute
+// without energy data reads "no data", or "cleared" with the reason when the last clear of the minute log dropped it
+// (it is in that clear's mask).
 // Hour bars are labelled in UTC (a local label repeats in the autumn DST hour); days and months are local dates.
 (() => {
   const page = document.getElementById("plug-history");
@@ -80,6 +83,34 @@
     });
     const zero = yOf(0).toFixed(1);
     const mins = Math.round((n * d.step_s) / 60);
+    // Load steps: times since the plug's current boot and their age from its uptime, valid without a synced clock.
+    const dur = (ms) => {
+      const s = Math.max(0, Math.round(ms / 1000));
+      if (s >= 3600) return Math.floor(s / 3600) + " h " + Math.floor((s % 3600) / 60) + " min";
+      return s >= 60 ? Math.floor(s / 60) + " min " + (s % 60) + " s" : s + " s";
+    };
+    const steps = (d.steps || []).map((e) => "<li>#" + e.seq + ": " + e.from_w + " W to " + e.to_w + " W, " + dur(e.ms) +
+      " after boot (" + dur(d.uptime_ms - e.ms) + " ago)</li>").join("");
+    // Minute energy: the three completed minutes before the open one; a minute without an entry had no data (not 0),
+    // or was cleared when the last clear dropped it: k minutes before its newest dropped minute with bit k of the mask
+    // set (k 0 to 3; the check comes first, as a shift count wraps at 32).
+    const em = d.minutes || [], cl = d.cleared || null;
+    const why = !cl ? "" : cl.why === "calibration" ? "cleared (calibration change)" :
+      cl.why === "clock" ? "cleared (clock step back)" : "cleared";
+    const dropped = (t) => {
+      const k = (cl.utc_s - t) / 60;
+      return Number.isInteger(k) && k >= 0 && k <= 3 && ((cl.mask >> k) & 1) === 1;
+    };
+    let cleared = 0;
+    const minute = (i) => {
+      const t = d.open_utc_s - 60 * (i + 1), m = em.find((x) => x.utc_s === t), c = !m && cl && dropped(t);
+      if (c) cleared++;
+      return new Date(t * 1000).toISOString().slice(11, 16) + " " +
+        (m ? m.wh.toFixed(3) + " Wh" + (m.f & 2 ? " (partial)" : "") : c ? why : "no data");
+    };
+    const line = d.open_utc_s != null ? [0, 1, 2].map(minute).join(", ") : "";
+    const energy = (em.length || cleared) && d.open_utc_s != null ? '<div style="font-size:.85em">Energy per minute (UTC, newest first): ' +
+      line + "</div>" : "";
     el.innerHTML = head("Power, last " + mins + " min (10 s means, since reboot)", "max " + peak.toFixed(1) + " W" +
       (lo < 0 ? ", min " + lo.toFixed(0) + " W" : "") + (clipped ? ", " + clipped + " clipped" : "")) +
       '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img"><line x1="0" x2="' + W + '" y1="' + zero + '" y2="' + zero +
@@ -87,7 +118,8 @@
       '" fill="none" stroke="#3b82f6" stroke-width="1.5"/>' + marks + '<text x="2" y="10" font-size="10" fill="currentColor">' +
       hi.toFixed(0) + ' W</text><text x="2" y="' + (Number(zero) - 2).toFixed(1) + '" font-size="10" fill="currentColor">0 W</text>' +
       (lo < 0 ? '<text x="2" y="' + (H - BOTTOM - 2) + '" font-size="10" fill="currentColor">' + lo.toFixed(0) + " W</text>" : "") +
-      "</svg>";
+      "</svg>" + (steps ? '<div style="font-size:.85em">Load steps (at least 25 W, since boot):<ul style="margin:2px 0">' +
+      steps + "</ul></div>" : "") + energy;
   }
 
   const get = async (s) => {
@@ -96,24 +128,33 @@
     return r.json();
   };
 
+  // Each series on its own: a failed one (503 while the device formats another answer) does not skip the rest.
+  // Still sequential, the device serves one history answer at a time.
   async function load() {
     const msg = document.getElementById("hist-msg");
-    try {
-      power(document.getElementById("hist-power"), await get("power"));
-      const h = await get("hour");
-      bars(document.getElementById("hist-hour"), "Last 48 hours (UTC hours)", h.items,
+    const failed = [];
+    let h = null;
+    const one = async (s, show) => {
+      try {
+        show(await get(s));
+      } catch (e) {
+        failed.push(s + " " + e);
+      }
+    };
+    await one("power", (d) => power(document.getElementById("hist-power"), d));
+    await one("hour", (d) => {
+      bars(document.getElementById("hist-hour"), "Last 48 hours (UTC hours)", d.items,
         (b) => pad2(new Date(b.k * 3600000).getUTCHours()) + ":00 UTC");
-      const d = await get("day");
-      bars(document.getElementById("hist-day"), "Last 62 days", d.items, (b) => {
-        const t = new Date(b.k * 86400000);
-        return pad2(t.getUTCDate()) + "." + pad2(t.getUTCMonth() + 1);
-      });
-      const m = await get("month");
-      bars(document.getElementById("hist-month"), "Last 24 months", m.items, (b) => pad2((b.k % 12) + 1) + "." + Math.floor(b.k / 12));
-      msg.textContent = h.items.length ? "" : "No history yet: it starts once the time is valid.";
-    } catch (e) {
-      msg.textContent = "History not available: " + e;
-    }
+      h = d;
+    });
+    await one("day", (d) => bars(document.getElementById("hist-day"), "Last 62 days", d.items, (b) => {
+      const t = new Date(b.k * 86400000);
+      return pad2(t.getUTCDate()) + "." + pad2(t.getUTCMonth() + 1);
+    }));
+    await one("month", (d) => bars(document.getElementById("hist-month"), "Last 24 months", d.items,
+      (b) => pad2((b.k % 12) + 1) + "." + Math.floor(b.k / 12)));
+    if (failed.length) msg.textContent = "History not available: " + failed.join(", ");
+    else msg.textContent = h.items.length ? "" : "No history yet: it starts once the time is valid.";
   }
   load();
   setInterval(load, 300000);

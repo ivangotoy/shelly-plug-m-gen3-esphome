@@ -1,6 +1,7 @@
 // Landing page of one unit (/u/<unit>/): one /state.json read per refresh, one read in flight at a time (a
 // poll waits for a slow answer), answers of reads started before a confirmation ignored and read again. The ON button asks the plug for a confirmation of the revision shown only when pressed; the plug
-// refuses it if anything changed (relay, latch, cut-off, timer, limits, decisions) and checks every gate again.
+// refuses it if anything changed (relay, latch, cut-off, timer, limits, decisions) and checks every gate again. A lost
+// answer to the ON shows an unknown outcome, never a refusal.
 "use strict";
 const unit = (location.pathname.match(/^\/u\/([a-z0-9][a-z0-9-]{0,30})\/$/) || [])[1];
 const base = "/u/" + unit + "/";
@@ -19,11 +20,12 @@ function offText(v) {
   if (v === 0) return "due now";
   return "in " + span(Math.ceil(v / 1000)) + " (at the read)";
 }
-// last_run of the snapshot: the receipt of the last completed run since the plug's restart.
+// last_run of the snapshot: the receipt of the last completed run since the plug's restart. Energy and cost are the
+// difference of the meter readings at the ON and the OFF, so they are approximate.
 function runText(r) {
   if (r === null) return "none since the restart";
   if (!r || typeof r.elapsed_s !== "number") return "unknown";
-  return span(r.elapsed_s) + ", " + r.kwh.toFixed(3) + " kWh, " + r.cost_eur.toFixed(3) + " EUR" +
+  return span(r.elapsed_s) + ", about " + r.kwh.toFixed(3) + " kWh, about " + r.cost_eur.toFixed(3) + " EUR" +
     (r.cost_partial ? " + " + r.unpriced_kwh.toFixed(3) + " kWh without price" : "") +
     ", ended by " + r.end + " (#" + r.decision + ")" + (r.partial ? ", started before the restart" : "");
 }
@@ -32,6 +34,11 @@ let readSeq = 0;       // newest read started
 let busy = false;      // a confirmation is in progress: no refresh
 let reading = false;   // a state read is in flight: a poll waits for it (a slow answer is not dropped)
 let readAt = 0;
+let unknownOn = "";    // the warning of an ON with an unknown outcome: kept in front of a failed read until a read of
+                       // this unit shows the relay on, another boot or a revision other than the clicked one (the warning is
+                       // replaced by the relay read) or the next click; the confirm may still run on the plug
+let clickedRev = null; // the revision on screen at the click
+let clickedBoot = null; // and its boot (the revision starts again at a restart; a nonce never outlives its boot)
 
 async function getJson(path) {
   const r = await fetch(base + path, { cache: "no-store", credentials: "same-origin" });
@@ -76,10 +83,18 @@ async function refresh() {
     if (!r.ok || !r.j) throw new Error("HTTP " + r.status);
     readAt = Date.now();
     render(r.j);
+    if (unknownOn && shown) {
+      if (shown.relay || shown.boot !== clickedBoot || shown.rev !== clickedRev) {
+        unknownOn = "";
+        msg("Relay is " + (shown.relay ? "on" : "off") + " now (read after the unknown ON result).");
+      } else {
+        msg(unknownOn + "Read: relay still off at the revision of the click.");
+      }
+    }
   } catch (e) {
     if (mine !== readSeq) return;
     render(null);
-    msg("Plug not reachable: " + e.message);
+    msg(unknownOn + "Plug not reachable: " + e.message);
   } finally {
     reading = false;
     if (mine !== readSeq && !busy) refresh();  // a confirmation ended while this read was in flight: read again
@@ -91,28 +106,54 @@ function tickAge() {
   if (readAt && Date.now() - readAt > 15000) { $("on").hidden = true; }
 }
 
+// The confirm answer: 200 with ok true is the ON, a JSON body with ok false a refusal (the plug's 409: nonce or a gate;
+// the adapter's 409: the plug does not answer as this unit). 400, 401, 403, 404, 413 and 503 without one come from
+// nginx, the adapter or the plug before the controller ran (503: busy, the job never started), so nothing switched.
+// Anything else (502, 504, no JSON body, a failure after the POST started) may hide an accepted ON: the outcome is
+// unknown and the POST is never repeated; the read-back after it shows the relay. The warning stays (also after a
+// failed read-back) until a read shows the relay on or a revision other than the clicked one: after a 504 the confirm
+// may still run on the plug, so the relay off at the clicked revision proves nothing yet. A nonce answer without a JSON ok false, or with ok true but no nonce of 16 hex digits
+// (the plug sends %016 PRIx64), is "not switched on" (nothing was sent yet).
+const NOT_RUN = [400, 401, 403, 404, 413, 503];
+const UNKNOWN_ON = "ON result unknown: ";
+
 async function switchOn() {
   if (busy || !shown) return;
   busy = true;
   readSeq++;  // answers of reads started before the click are ignored
   const on = $("on");
   on.disabled = true;
+  let sent = false;  // the confirm POST has started: from here a lost answer may hide an accepted ON
+  unknownOn = "";
+  clickedRev = shown.rev;
+  clickedBoot = shown.boot;
   try {
     msg("Asking the plug...");
     const n = await getJson("nonce?action=on&rev=" + encodeURIComponent(shown.rev));
-    if (!n.ok || !n.j || !n.j.ok) {
-      msg("Refused: " + ((n.j && (n.j.reason || n.j.error)) || "HTTP " + n.status) + ". The page shows the current state again.");
+    if (!n.ok || !n.j || n.j.ok !== true) {
+      const j = n.j && typeof n.j === "object" && n.j.ok === false ? n.j : null;
+      msg((j ? "Refused: " + (j.reason || j.error || "HTTP " + n.status) : "Not switched on: HTTP " + n.status) +
+          ". The page shows the current state again.");
+      return;
+    }
+    if (typeof n.j.nonce !== "string" || !/^[0-9a-fA-F]{16}$/.test(n.j.nonce)) {
+      msg("Not switched on: bad nonce answer. The page shows the current state again.");
       return;
     }
     msg("Switching on...");
+    sent = true;
     const r = await fetch(base + "confirm?action=on&nonce=" + encodeURIComponent(n.j.nonce),
                           { method: "POST", cache: "no-store", credentials: "same-origin" });
-    let a = {};
+    let a = null;
     try { a = await r.json(); } catch (e) {}
-    if (r.ok && a.ok) msg("Relay is on (decision #" + a.decision + ").");
-    else msg("Refused: " + (a.reason || a.error || "HTTP " + r.status));
+    if (!a || typeof a !== "object") a = null;
+    if (r.ok && a && a.ok === true) msg("Relay is on (decision #" + a.decision + ").");
+    else if (a && a.ok === false) msg("Refused: " + (a.reason || a.error || "HTTP " + r.status));
+    else if (NOT_RUN.includes(r.status)) msg("Not switched on: HTTP " + r.status + ". The page shows the current state again.");
+    else msg(unknownOn = UNKNOWN_ON + "HTTP " + r.status + ". Check the relay and the last decision. ");
   } catch (e) {
-    msg("Failed: " + e.message);
+    if (sent) msg(unknownOn = UNKNOWN_ON + e.message + ". Check the relay and the last decision. ");
+    else msg("Failed: " + e.message);
   } finally {
     on.disabled = false;
     busy = false;

@@ -117,7 +117,7 @@ struct Plug {
     uint32_t save_max_ms{0};      // longest relay record save, sync and read back
     uint64_t prot_last_ms{0};
   } diag;
-  uint64_t on_since{0};      // time of the last accepted close
+  uint64_t on_since{0};      // last accepted close (the boot for a relay kept on through the upload restart)
   uint64_t net_grace_until{0};  // modem restart grace after a cycle's return (RAM)
   uint64_t last_sync_ms{0};  // 0 = no time sync in this boot
   int64_t last_sync_epoch{0};
@@ -164,6 +164,9 @@ struct Unit {
   bool key_at_boot{false};
   bool web_set{false}, ap_set{false}, gotify_set{false};
   bool pending{false};  // a value was provisioned in this boot: it acts after "apply_unit"
+  // A staging write or the boot cleanup of staged values failed in this boot: the staged set may be incomplete or
+  // left over, so no setter and no apply is taken until a restart (RAM only).
+  bool stage_bad{false};
   char suffix[7]{};
   char name[24]{};
   char friendly[40]{};
@@ -284,33 +287,53 @@ inline void unit_boot() {
 }
 
 // Staging (glue/creds.h): only on a keyed session: with a key active the API accepts no plaintext or zero-key session
-// at all.
-inline bool prov_write_(const char *key, const StringRef &v) {
+// at all. Like the apply, a value is written only with room for it plus NVS_FREE_RESERVE (the control records'
+// room); without that room, or without a count, nothing is written and `room` names the reason.
+inline bool prov_write_(const char *key, const StringRef &v, const char *&room) {
   std::string s;
   s.reserve(v.size() + 1);
   s += v.size() ? 'v' : 'x';
   s.append(v.c_str(), v.size());
   char sk[16];
   snprintf(sk, sizeof(sk), "s_%s", key);
+  nvs_stats_t st;
+  if (nvs_get_stats(nullptr, &st) != ESP_OK) {
+    room = "NVS room not known";
+  } else if (st.available_entries < plogic::NVS_FREE_RESERVE + plogic::nvs_str_entries((uint32_t) s.size() + 1)) {
+    room = "not enough NVS room";
+  }
   nvs_handle_t h;
-  if (nvs_open(UNIT_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+  if (room != nullptr || nvs_open(UNIT_NS, NVS_READWRITE, &h) != ESP_OK) {
+    std::fill(s.begin(), s.end(), '\0');
+    return false;
+  }
   bool ok = nvs_set_str(h, sk, s.c_str()) == ESP_OK && nvs_commit(h) == ESP_OK;
   nvs_close(h);
   std::fill(s.begin(), s.end(), '\0');
   return ok;
 }
-// Boot: staged values of an earlier boot were never applied: dropped.
+// Boot: staged values of an earlier boot were never applied: dropped. When that cannot be done (no open, an erase
+// error other than "not found", no commit) a left-over value could be applied with this boot's: staging is blocked.
 inline void prov_drop_staged_() {
   nvs_handle_t h;
-  if (nvs_open(UNIT_NS, NVS_READWRITE, &h) != ESP_OK) return;
+  if (nvs_open(UNIT_NS, NVS_READWRITE, &h) != ESP_OK) {
+    U().stage_bad = true;
+    ESP_LOGE(PX_TAG, "staged values: NVS not opened, provisioning blocked until a restart");
+    return;
+  }
   bool any = false;
   for (const char *key : PROV_KEYS) {
     char sk[16];
     snprintf(sk, sizeof(sk), "s_%s", key);
-    any = nvs_erase_key(h, sk) == ESP_OK || any;
+    esp_err_t rc = nvs_erase_key(h, sk);
+    any = rc == ESP_OK || any;
+    if (rc != ESP_OK && rc != ESP_ERR_NVS_NOT_FOUND) U().stage_bad = true;
   }
-  if (any) {
-    nvs_commit(h);
+  if (any && nvs_commit(h) != ESP_OK) U().stage_bad = true;
+  // "Dropped" only when every erase and the commit worked.
+  if (U().stage_bad) {
+    ESP_LOGE(PX_TAG, "staged values not dropped, provisioning blocked until a restart");
+  } else if (any) {
     ESP_LOGW(PX_TAG, "provisioned values without apply_unit dropped");
   }
   nvs_close(h);
@@ -329,6 +352,11 @@ inline bool prov_check_(const char *what, std::initializer_list<std::pair<plogic
     prov_err_() = "no unit key";
     return false;
   }
+  if (U().stage_bad) {
+    ESP_LOGW(PX_TAG, "provisioning %s refused: incomplete staging, restart before provisioning", what);
+    prov_err_() = "incomplete staging, restart before provisioning";
+    return false;
+  }
   if (const char *m = maint_block_()) {  // Maintenance (relay off, nothing pending, no storage fault)
     ESP_LOGW(PX_TAG, "provisioning %s refused: %s", what, m);
     prov_err_() = m;
@@ -344,11 +372,17 @@ inline bool prov_check_(const char *what, std::initializer_list<std::pair<plogic
   }
   return true;
 }
-inline bool prov_done_(const char *what, bool ok) {
+// room: the setter wrote nothing (prov_write_ refused for room): a plain refusal, staging stays usable.
+inline bool prov_done_(const char *what, bool ok, const char *room) {
   if (ok) {
     U().pending = true;
     ESP_LOGI(PX_TAG, "provisioned %s (acts after apply_unit)", what);
+  } else if (room != nullptr) {
+    ESP_LOGW(PX_TAG, "provisioning %s refused: %s", what, room);
+    prov_err_() = room;
   } else {
+    // A login's first value may be staged without its second: nothing staged in this boot is applied.
+    U().stage_bad = true;
     ESP_LOGE(PX_TAG, "provisioning %s: NVS write failed", what);
     prov_err_() = "NVS write failed";
   }
@@ -356,29 +390,47 @@ inline bool prov_done_(const char *what, bool ok) {
 }
 inline bool prov_web_login(const StringRef &user, const StringRef &pass) {
   if (!prov_check_("web login", {{plogic::Cred::WEB_USER, &user}, {plogic::Cred::WEB_PASS, &pass}})) return false;
-  return prov_done_("web login", prov_write_("web_user", user) &&
-                              prov_write_("web_pass", pass));
+  const char *room = nullptr;
+  bool ok = prov_write_("web_user", user, room);
+  if (ok) {
+    ok = prov_write_("web_pass", pass, room);
+    room = nullptr;  // the user is staged: a refused password leaves a mixed login
+  }
+  return prov_done_("web login", ok, room);
 }
 inline bool prov_ssh_login(const StringRef &user, const StringRef &pass) {
   if (!prov_check_("SSH login", {{plogic::Cred::SSH_USER, &user}, {plogic::Cred::SSH_PASS, &pass}})) return false;
-  return prov_done_("SSH login", prov_write_("ssh_user", user) &&
-                              prov_write_("ssh_pass", pass));
+  const char *room = nullptr;
+  bool ok = prov_write_("ssh_user", user, room);
+  if (ok) {
+    ok = prov_write_("ssh_pass", pass, room);
+    room = nullptr;  // the user is staged: a refused password leaves a mixed login
+  }
+  return prov_done_("SSH login", ok, room);
 }
 inline bool prov_ssh_keys(const StringRef &keys) {
   if (!prov_check_("SSH keys", {{plogic::Cred::SSH_KEYS, &keys}})) return false;
-  return prov_done_("SSH keys", prov_write_("ssh_keys", keys));
+  const char *room = nullptr;
+  bool ok = prov_write_("ssh_keys", keys, room);
+  return prov_done_("SSH keys", ok, room);
 }
 inline bool prov_ssh_host_key(const StringRef &key) {
   if (!prov_check_("SSH host key", {{plogic::Cred::SSH_HOST_KEY, &key}})) return false;
-  return prov_done_("SSH host key", prov_write_("ssh_hk", key));
+  const char *room = nullptr;
+  bool ok = prov_write_("ssh_hk", key, room);
+  return prov_done_("SSH host key", ok, room);
 }
 inline bool prov_ap_password(const StringRef &pass) {
   if (!prov_check_("access point password", {{plogic::Cred::AP_PASS, &pass}})) return false;
-  return prov_done_("access point password", prov_write_("ap_pass", pass));
+  const char *room = nullptr;
+  bool ok = prov_write_("ap_pass", pass, room);
+  return prov_done_("access point password", ok, room);
 }
 inline bool prov_gotify_token(const StringRef &token) {
   if (!prov_check_("Gotify token", {{plogic::Cred::GOTIFY_TOKEN, &token}})) return false;
-  return prov_done_("Gotify token", prov_write_("gotify", token));
+  const char *room = nullptr;
+  bool ok = prov_write_("gotify", token, room);
+  return prov_done_("Gotify token", ok, room);
 }
 
 inline bool clock_valid() { return id(ntp_time).now().is_valid(); }
@@ -419,7 +471,7 @@ inline void alert_pump_(uint64_t now) {
     bool confirmed = p.sender.confirmed.load();
     p.sender.state.store(0);
     if (code < 200 || code >= 300) {
-      ESP_LOGW(PX_TAG, "alert not delivered: %d", code);
+      ESP_LOGW(PX_TAG, "alert not delivered: %s", p.sender.why);
     } else if (!confirmed) {
       ESP_LOGW(PX_TAG, "alert answer %d without a message id: delivery not confirmed", code);
     }
@@ -488,6 +540,10 @@ inline void log_last_() {
 inline bool on_loop_task_() {
   auto &p = P();
   return p.loop_task == nullptr || xTaskGetCurrentTaskHandle() == p.loop_task;
+}
+
+namespace hist_ns {
+inline void step_reseed(bool relay_edge);  // a relay edge or a calibration change: no load step across it (local history below)
 }
 
 #include "glue/ctl.h"
@@ -667,7 +723,7 @@ inline void on_current(float x) {
 }
 
 namespace hist_ns {
-inline void power_frame(float w, uint64_t now);
+inline void power_frame(float w, uint64_t now, bool trusted);
 }
 
 inline void on_power(float w) {
@@ -730,7 +786,7 @@ inline void on_power(float w) {
     alert("negative power", buf);
   }
   // The threshold is learned from the runs with the load (larger of the set threshold and half the median run
-  // minimum); silent until 3 runs are learned.
+  // minimum); until 3 runs are learned the set threshold alone counts.
   if (!id(expected_load).state && p.run_min.active) p.run_min.drop();  // switched off mid-run
   if (trusted && id(expected_load).state) {
     p.run_min.frame(p.ctrl.cmd, p.on_since, w, now);
@@ -739,21 +795,26 @@ inline void on_power(float w) {
       ESP_LOGI(PX_TAG, "expected load: 6 h minimum learned (%u runs)", (unsigned) p.learn.n);
     }
   }
-  float lthr = plogic::learned_threshold(id(expected_load_threshold).state, p.learn);
+  float lthr = plogic::load_alarm_threshold(id(expected_load_threshold).state, p.learn);
   if (trusted && std::isfinite(lthr) &&
       p.labs.frame(id(expected_load).state, p.ctrl.cmd, p.on_since, w, lthr,
                    (uint32_t) minutes_ms(id(expected_load_delay).state), now)) {
-    p.run_min.alerted = true;
     char buf[160];
-    snprintf(buf, sizeof(buf), "Relay on, but the load stays below %.1f W (learned) for %.0f min (%.1f W): unplugged "
-             "or not started?", lthr, id(expected_load_delay).state, w);
+    snprintf(buf, sizeof(buf), "Relay on, but the load stays below %.1f W (%s) for %.0f min (%.1f W): unplugged "
+             "or not started?", lthr,
+             p.learn.n >= plogic::LEARN_RUNS && !(lthr <= id(expected_load_threshold).state) ? "learned" : "set",
+             id(expected_load_delay).state, w);
     ESP_LOGW(PX_TAG, "%s", buf);
     alert("expected load absent", buf);
   }
+  // Every segment in which the alert is active stays out of learning (RunMin::segment clears the mark at each
+  // segment end). A segment or run that ends before the alert fires is learned only when its minimum is not below
+  // the alert threshold in effect (RunMin::usable_).
+  if (p.labs.alerted) p.run_min.alerted = true;
   if (trusted) {
     p.acct.peak(w, epoch_now());
-    hist_ns::power_frame(w, now);
   }
+  hist_ns::power_frame(w, now, trusted);
 }
 
 namespace hist_ns {
@@ -815,6 +876,10 @@ inline void save_checkpoint_() {
   }
 }
 
+namespace hist_ns {
+inline void energy_minute(uint64_t ms, int64_t epoch, bool dated, bool back, uint32_t d);  // minute energy (history below)
+}
+
 #include "glue/energy.h"
 
 // NTC: the reading and the ADC voltage behind it (rail check).
@@ -860,10 +925,14 @@ struct Hist {
   plogic::Series<62> days;
   plogic::Series<24> months;
   plogic::PowerRing ring;
+  plogic::StepLog steps;  // the last load steps since boot
+  plogic::MinuteLog minutes;  // energy of the last completed minutes since boot
   nvs_handle_t nvs{0};
   bool nvs_ok{false};
   bool ready{false};
   bool have_base{false};
+  bool boot{true};  // no counted tick since boot: the energy between the last checkpoint and the reset is lost
+  bool lost{false};  // energy dropped by ticks without a synced clock since the last counted tick
   uint64_t last_pulses{0};
   double last_eur{0.0};
   uint32_t write_fail{0};
@@ -890,11 +959,13 @@ namespace hist_ns {
 inline uint32_t day_key_(const ESPTime &t) { return (uint32_t) plogic::days_from_civil(t.year, t.month, t.day_of_month); }
 inline uint32_t month_key_(const ESPTime &t) { return (uint32_t) (t.year * 12 + t.month - 1); }
 
-// NVS entries, every 60 s.
+// NVS entries, every 60 s and before every checkpoint and history slot (the one-time conversion at setup counts
+// once before its slots). A failed count leaves them unknown, so no write is taken on an earlier count.
 inline void nvs_tick_() {
+  auto &p = P();
+  p.nvs_known = false;
   nvs_stats_t st;
   if (nvs_get_stats(nullptr, &st) != ESP_OK) return;
-  auto &p = P();
   p.nvs_used = (uint32_t) st.used_entries;
   p.nvs_free = (uint32_t) st.available_entries;  // free_entries includes the reserved page
   p.nvs_known = true;
@@ -946,10 +1017,33 @@ inline bool save_open() {
   return P().open_pref.save(&o) && P().open_pref.sync();
 }
 
-inline void power_frame(float w, uint64_t now) {
+// A complete meter frame: trusted ones into the 10 s bins; every one to the load step log (an untrusted one re-seeds
+// it, as do a missing frame, a relay edge and a calibration change).
+inline void power_frame(float w, uint64_t now, bool trusted) {
   auto &h = hist();
   LockGuard g(h.mu);
-  h.ring.frame(w, now);
+  if (trusted) h.ring.frame(w, now);
+  h.steps.feed(now, w, trusted);
+}
+inline void step_reseed(bool relay_edge) {
+  auto &h = hist();
+  LockGuard g(h.mu);
+  if (relay_edge) {
+    h.steps.edge(now_ms());
+  } else {
+    h.steps.reseed(now_ms());
+  }
+}
+// Every energy acquisition: the accounting's pulse delta and timestamp (glue/energy.h).
+inline void energy_minute(uint64_t ms, int64_t epoch, bool dated, bool back, uint32_t d) {
+  auto &h = hist();
+  LockGuard g(h.mu);
+  h.minutes.feed(ms, epoch, dated, back, d);
+}
+inline void minutes_clear() {
+  auto &h = hist();
+  LockGuard g(h.mu);
+  h.minutes.clear(plogic::MinuteClear::CALIBRATION);
 }
 
 // 10 s tick: energy and cost since the last tick into the open buckets; closed buckets to their slots.
@@ -965,6 +1059,18 @@ inline void tick() {
   double eur = p.acct.c.cost;
   auto now = id(ntp_time).now();
   if (!h.have_base || !now.is_valid() || p.sched.clock != plogic::ClockState::SYNCED) {
+    // Not counted: energy since the last tick is in no bucket. Only when pulses came is anything lost; it may belong
+    // to the buckets open at the loss (no tick advances them meanwhile), so they are partial. Before the first counted
+    // tick of a boot the newest bucket is the rebuilt one (already partial) or a sealed slot (stays as sealed).
+    if (h.have_base && pulses != h.last_pulses) {
+      h.lost = true;
+      if (!h.boot) {
+        LockGuard g(h.mu);
+        h.hours.b[47].flags |= plogic::B_PARTIAL;
+        h.days.b[61].flags |= plogic::B_PARTIAL;
+        h.months.b[23].flags |= plogic::B_PARTIAL;
+      }
+    }
     h.last_pulses = pulses;
     h.last_eur = eur;
     h.have_base = true;
@@ -982,6 +1088,14 @@ inline void tick() {
     bh = h.hours.advance((uint32_t) (now.timestamp / 3600), ch);
     bd = h.days.advance(day_key_(now), cd);
     bm = h.months.advance(month_key_(now), cm);
+    // The first counted tick after a boot (the energy before the reset since the last checkpoint is lost) or after
+    // ticks without a synced clock that dropped energy (it may belong here): the buckets it goes into are partial.
+    if (h.boot || h.lost) {
+      h.hours.b[47].flags |= plogic::B_PARTIAL;
+      h.days.b[61].flags |= plogic::B_PARTIAL;
+      h.months.b[23].flags |= plogic::B_PARTIAL;
+      h.boot = h.lost = false;
+    }
     h.hours.add(dk, de);
     h.days.add(dk, de);
     h.months.add(dk, de);
@@ -1032,14 +1146,34 @@ inline void write_buckets_(AsyncResponseStream *st, const char *series, const pl
 }
 
 // GET /history.json?series=power|hour|day|month: one series at a time, copied under the lock and formatted after it.
+// The power answer also lists the last load steps (oldest first, "ms" since boot like "uptime_ms") and the energy of
+// the last completed minutes (newest first, "utc_s" the UTC start of the minute) after "open_utc_s", the open minute
+// (null when none) they count back from, and "cleared", the last clear that dropped minutes: "utc_s" the newest minute
+// it dropped, "mask" the dropped minutes back from it (bit k: k minutes before, bit 0 always set) and "why"
+// "calibration" or "clock" (null when none since boot). The copies are on the stack.
 inline void write_json(AsyncResponseStream *st, const std::string &series) {
   auto &h = hist();
   if (series == "power") {
-    int count;
+    int count, ns, nm;
+    bool open;
+    int64_t open_min, clear_min;
+    plogic::MinuteClear clear_why;
+    unsigned clear_mask;
+    plogic::LoadStep steps[plogic::StepLog::N];
+    plogic::Minute mins[plogic::MinuteLog::N];
     {
       LockGuard g(h.mu);
       count = h.ring.count;
       for (int k = 0; k < count; k++) h.copy.pb[k] = h.ring.at(k);
+      ns = h.steps.count;
+      for (int k = 0; k < ns; k++) steps[k] = h.steps.at(k);
+      nm = h.minutes.count;
+      for (int k = 0; k < nm; k++) mins[k] = h.minutes.at(k);
+      open = h.minutes.open;
+      open_min = h.minutes.ring[h.minutes.head].utc_minute;
+      clear_min = h.minutes.clear_minute;
+      clear_why = h.minutes.clear_why;
+      clear_mask = h.minutes.clear_mask;
     }
     st->printf("{\"series\":\"power\",\"step_s\":10,\"uptime_ms\":%" PRIu64 ",\"items\":[", now_ms());
     for (int k = 0; k < count; k++) {
@@ -1050,7 +1184,26 @@ inline void write_json(AsyncResponseStream *st, const std::string &series) {
         st->printf("%s[%.1f,%u,%u]", k ? "," : "", (double) b.dw / 10.0, (unsigned) b.n, (unsigned) b.flags);
       }
     }
-    st->print("]}");
+    st->print("],\"steps\":[");
+    for (int k = 0; k < ns; k++) {
+      st->printf("%s{\"seq\":%u,\"ms\":%" PRIu64 ",\"from_w\":%d,\"to_w\":%d}", k ? "," : "", (unsigned) steps[k].seq,
+                 steps[k].ms, (int) steps[k].from_w, (int) steps[k].to_w);
+    }
+    if (open) {
+      st->printf("],\"open_utc_s\":%" PRId64 ",\"minutes\":[", open_min * 60);
+    } else {
+      st->print("],\"open_utc_s\":null,\"minutes\":[");
+    }
+    for (int k = 0; k < nm; k++) {
+      st->printf("%s{\"utc_s\":%" PRId64 ",\"wh\":%.3f,\"f\":%u}", k ? "," : "", mins[k].utc_minute * 60,
+                 plogic::minute_wh(mins[k].pulses), mins[k].partial ? (unsigned) plogic::B_PARTIAL : 0u);
+    }
+    if (clear_why == plogic::MinuteClear::NONE) {
+      st->print("],\"cleared\":null}");
+    } else {
+      st->printf("],\"cleared\":{\"utc_s\":%" PRId64 ",\"mask\":%u,\"why\":\"%s\"}}", clear_min * 60, clear_mask,
+                 clear_why == plogic::MinuteClear::CALIBRATION ? "calibration" : "clock");
+    }
   } else if (series == "day") {
     copy_series_<62>(h.days);
     write_buckets_(st, "day", h.copy.b, 62);
@@ -1548,6 +1701,8 @@ inline void cal_store_(const plogic::Cal &c, const char *what) {
   p.in.invalidate_meter();
   if (temp) p.in.invalidate_temp();
   p.run_min.drop();
+  hist_ns::step_reseed(false);
+  hist_ns::minutes_clear();
   auto &h = hist();
   if (h.ready) {
     {
@@ -1760,31 +1915,33 @@ inline std::string settings_export_() {
 
 
 // Lowest free stack of the loop, SSH, web server, alert and ping tasks since boot (bytes), from one copy of the
-// task list every 30 s (a task that ends between two copies is not touched; the copy is taken with the scheduler
-// suspended). The longest loop comes from the debug component's "Loop time".
+// task list every 30 s (a task that ends between two copies is not touched). The copy holds pointers to the names in
+// the task records, so the names are compared and the minima kept while the scheduler is suspended: once it runs again
+// a task can be deleted and its record reused. The longest loop comes from the debug component's "Loop time".
 inline void diag_tick_() {
   auto &d = P().diag;
   float lt = id(loop_time).state;
   if (std::isfinite(lt) && lt > d.loop_max_ms) d.loop_max_ms = (uint32_t) lt;
   static const char *const names[5] = {"loopTask", "ssh_console", "httpd", "alerts", "ping"};
   constexpr UBaseType_t MAX_TASKS = 24;
-  if (uxTaskGetNumberOfTasks() > MAX_TASKS) {
-    d.task_list_failures++;
-    return;
-  }
   TaskStatus_t *st = new (std::nothrow) TaskStatus_t[MAX_TASKS];
   if (st == nullptr) {
     d.task_list_failures++;
     return;
   }
-  UBaseType_t n = uxTaskGetSystemState(st, MAX_TASKS, nullptr);
+  // Counted while suspended: no task is created between the count and the copy. More tasks than the table: a failure.
+  vTaskSuspendAll();
+  UBaseType_t n = uxTaskGetNumberOfTasks() <= MAX_TASKS ? uxTaskGetSystemState(st, MAX_TASKS, nullptr) : 0;
   for (UBaseType_t k = 0; k < n; k++) {
     for (int t = 0; t < 5; t++) {
-      if (strcmp(st[k].pcTaskName, names[t]) == 0 && st[k].usStackHighWaterMark < d.stack_min[t]) {
+      if (strncmp(st[k].pcTaskName, names[t], configMAX_TASK_NAME_LEN) == 0 &&
+          st[k].usStackHighWaterMark < d.stack_min[t]) {
         d.stack_min[t] = st[k].usStackHighWaterMark;
       }
     }
   }
+  xTaskResumeAll();
+  if (n == 0) d.task_list_failures++;
   delete[] st;
 }
 inline float diag_stack_min() {
@@ -1831,133 +1988,7 @@ inline uint32_t snap_rev_() {
   return p.snap_rev;
 }
 
-inline void json_str_(std::string &o, const char *key, const std::string &v) {
-  o += '"';
-  o += key;
-  o += "\":\"";
-  for (char c : v) {
-    if (c == '"' || c == '\\') {
-      o += '\\';
-      o += c;
-    } else if ((unsigned char) c >= 0x20) {
-      o += c;
-    }
-  }
-  o += "\",";
-}
-inline void json_num_(std::string &o, const char *key, float v, const char *fmt = "%.2f") {
-  char b[48];
-  if (!std::isfinite(v)) {
-    snprintf(b, sizeof(b), "\"%s\":null,", key);
-  } else {
-    int k = snprintf(b, sizeof(b), "\"%s\":", key);
-    k += snprintf(b + k, sizeof(b) - k, fmt, (double) v);
-    snprintf(b + k, sizeof(b) - k, ",");
-  }
-  o += b;
-}
-inline void json_bool_(std::string &o, const char *key, bool v) {
-  o += '"';
-  o += key;
-  o += v ? "\":true," : "\":false,";
-}
-// "off_in_ms": milliseconds to the next armed OFF of the running relay (auto-off, timed OFF or scheduled stop, the
-// earliest; 0 = due), null when none. Not part of the revision: the countdown alone never invalidates a confirmation.
-inline void json_off_in_(std::string &o, const plogic::Controller &c, uint64_t now) {
-  const auto ev = c.next_event(now);
-  const bool ends_run = c.cmd && (ev.kind == plogic::NextKind::AUTO_OFF || ev.kind == plogic::NextKind::TIMER_OFF ||
-                                  ev.kind == plogic::NextKind::SCHEDULE_STOP);
-  if (ends_run) {
-    char b[40];
-    snprintf(b, sizeof(b), "\"off_in_ms\":%" PRIu64 ",", ev.in_ms);
-    o += b;
-  } else {
-    o += "\"off_in_ms\":null,";
-  }
-}
-
-// One bounded snapshot for the landing page and the update check (main loop). Unknown values are null.
-// GET /trip_trace: the readings before the last trip (or the running ones while none is frozen), made on the loop in a
-// buffer of at most plogic::TRIP_TRACE_JSON_MAX bytes.
-inline int trip_trace_json_(std::string &out) {
-  out.assign(plogic::TRIP_TRACE_JSON_MAX, '\0');
-  size_t n = P().trace.json(now_ms(), &out[0], out.size());
-  if (n == 0) {
-    out = "{\"error\":\"trace too long\"}";
-    return 500;
-  }
-  out.resize(n);
-  return 200;
-}
-inline std::string state_json_() {
-  auto &p = P();
-  uint64_t now = now_ms();
-  std::string o;
-  o.reserve(1300);
-  char b[96];
-  o += '{';
-  json_str_(o, "unit", U().name);
-  snprintf(b, sizeof(b), "\"boot\":\"%04x\",\"rev\":%u,\"uptime_s\":%" PRIu64 ",", (unsigned) p.boot_id,
-           (unsigned) snap_rev_(), now / 1000);
-  o += b;
-  char elf[65];
-  elf_hex_(elf, 64);
-  json_str_(o, "elf", elf);
-  uint8_t mac[6];
-  get_mac_address_raw(mac);
-  char ms[18];
-  snprintf(ms, sizeof(ms), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  json_str_(o, "mac", ms);
-  const esp_partition_t *run = esp_ota_get_running_partition();
-  json_str_(o, "slot", run != nullptr ? run->label : "");
-  snprintf(b, sizeof(b), "\"upd_state\":%d,", (int) p.upd_now);
-  o += b;
-  json_bool_(o, "relay", p.ctrl.cmd);
-  json_bool_(o, "commissioned", unit_commissioned());
-  json_bool_(o, "manual_stop", p.ctrl.manual_stop());
-  json_bool_(o, "latched", p.ctrl.latched());
-  json_bool_(o, "store_fault", p.ctrl.store_fault());
-  json_bool_(o, "pending_start", p.ctrl.pending_start());
-  json_off_in_(o, p.ctrl, now);
-  char rcpt[256];
-  plogic::receipt_json(p.receipt, rcpt, sizeof(rcpt));
-  o += rcpt;
-  char names[64];
-  plogic::fault_names(p.ctrl.rec.trip_bits, names, sizeof(names));
-  json_str_(o, "trip", p.ctrl.rec.trip_bits ? names : "");
-  plogic::fault_names(p.prot.bits, names, sizeof(names));
-  json_str_(o, "cutoff", p.prot.bits ? names : "");
-  bool eligible = !p.ctrl.cmd && p.ctrl.check_on(Source::USER, now, ctx()) == Reason::OK;
-  json_bool_(o, "eligible", eligible);
-  json_str_(o, "block", block_reason_text());
-  json_str_(o, "next_on", next_on_text());
-  json_str_(o, "last", last_request_text());
-  bool fresh = p.in.frame_fresh(now);
-  json_num_(o, "power_w", fresh ? p.in.w : NAN, "%.1f");
-  json_num_(o, "voltage_v", fresh ? p.in.v : NAN, "%.1f");
-  json_num_(o, "current_a", fresh ? p.in.i : NAN, "%.3f");
-  json_num_(o, "temp_c", p.in.temp_valid && now - p.in.temp_ms <= plogic::TEMP_FRESH_MS ? p.in.t : NAN, "%.1f");
-  json_num_(o, "meter_age_s", id(meter_age).state, "%.1f");
-  o += "\"diag\":{";
-  snprintf(b, sizeof(b), "\"loop_max_ms\":%u,\"heap_min\":%u,", (unsigned) p.diag.loop_max_ms,
-           (unsigned) esp_get_minimum_free_heap_size());
-  o += b;
-  snprintf(b, sizeof(b), "\"prot_gap_max_ms\":%u,\"save_max_ms\":%u,\"alloc_failures\":%u,",
-           (unsigned) p.diag.prot_gap_max_ms, (unsigned) p.diag.save_max_ms, (unsigned) alloc_failures_().load());
-  o += b;
-  static const char *const tn[5] = {"loop", "ssh", "httpd", "alerts", "ping"};
-  o += "\"stack_min\":{";
-  for (int t = 0; t < 5; t++) {
-    if (p.diag.stack_min[t] == UINT32_MAX) {
-      snprintf(b, sizeof(b), "%s\"%s\":null", t ? "," : "", tn[t]);
-    } else {
-      snprintf(b, sizeof(b), "%s\"%s\":%u", t ? "," : "", tn[t], (unsigned) p.diag.stack_min[t]);
-    }
-    o += b;
-  }
-  o += "}}}";
-  return o;
-}
+#include "glue/state_json.h"
 
 // The confirmation is issued for the revision the page shows, only while an ON by hand would be accepted.
 inline int nonce_issue_(uint32_t rev, std::string &out) {
@@ -2199,12 +2230,9 @@ inline void boot() {
   }
   p.sched_pref = global_preferences->make_preference<plogic::SchedRecord>(fnv1_hash("plug_sched_v1"), true);
   plogic::SchedRecord s{};
-  if (p.sched_pref.load(&s) && s.version == plogic::SCHED_VERSION) {
-    p.sched.hw_min = s.hw_min;
-  } else {
+  if (!(p.sched_pref.load(&s) && s.version == plogic::SCHED_VERSION)) {
     int old_last[4] = {id(sched_last_event), id(sched2_last_event), id(sunset_last_event), id(sunrise_last_event)};
-    p.sched.hw_min = plogic::migrate_hw(old_last, 4);
-    p.sched.hw_dirty = true;
+    s = plogic::SchedRecord{plogic::SCHED_VERSION, 0, plogic::migrate_hw(old_last, 4)};
   }
   // Applied schedule settings. First boot of this image: the four time entities take the times of the old hour and
   // minute numbers, and the current settings become the applied set (the schedule keeps running as before).
@@ -2231,6 +2259,10 @@ inline void boot() {
     p.sched_cfg_pref.save(&p.sched_cfg);
     ESP_LOGI(PX_TAG, "schedule times migrated to the time entities");
   }
+  // The scheduler takes the set it had adopted from the record (the set in flash only from an older or migrated
+  // record): a set applied before the first valid time, also before a restart, is a change at that time (acts on
+  // nothing at once), not adopted as the boot's own.
+  plogic::sched_restore(p.sched, s, plogic::sched_cfg_hash(p.sched_cfg));
   sched_state_update_();
   // Night times: the two time entities take the old start and end hours once.
   auto night_pref = global_preferences->make_preference<uint32_t>(fnv1_hash("plug_night_v1"), true);
@@ -2267,12 +2299,13 @@ inline void boot() {
     p.net_budget.check = plogic::net_check(p.net_budget);
     p.net_pref.save(&p.net_budget);
   }
-  if (p.net_budget.cycling) {
+  // The flag is saved before the modem power cycle starts and cleared after its return (net_cycle_end_): the cycle
+  // may not have started or may have ended. The alert waits for pin_boot below, which decides the relay.
+  const bool cycle_recorded = p.net_budget.cycling != 0;
+  if (cycle_recorded) {
     p.net_budget.cycling = 0;
     p.net_budget.check = plogic::net_check(p.net_budget);
     p.net_pref.save(&p.net_budget);
-    alert("modem cycle interrupted", "A restart came during a modem power cycle: the relay stays off until switched "
-                                     "on");
   }
   p.upd_pref = global_preferences->make_preference<plogic::UpdRecord>(fnv1_hash("plug_upd_v1"), true);
   char elf[17];
@@ -2280,9 +2313,9 @@ inline void boot() {
   bool upd_changed = false;
   bool upd_loaded = p.upd_pref.load(&p.upd);
   p.upd_now = plogic::upd_boot(p.upd, upd_loaded, elf, upd_changed);
-  if (upd_changed && !(p.upd_pref.save(&p.upd) && p.upd_pref.sync())) {
-    ESP_LOGE(PX_TAG, "update check record: save failed");
-  }
+  // The boot's change saved and synced; a failed save is tried again (upd_restore_try_, glue/maint.h) until
+  // saved, else the mark of a planned restart stays in flash and a crash before the next saved change boots as planned.
+  if (upd_changed) upd_restore_try_(now_ms());
   if (p.upd_now == plogic::Upd::FAILED && upd_changed) p.upd_why = "restart during the check";
   // The saved pair values (same keys as before this image).
   for (number::Number *n : {&id(voltage_limit_high), &id(voltage_limit_low), &id(done_run_power),
@@ -2299,13 +2332,26 @@ inline void boot() {
   size_t mode = ai.has_value() ? *ai : 2;  // 0 Last state, 1 On at every power return, 2 Off
   bool on = p.boot_kind == plogic::BootKind::SOFTWARE ? plogic::sw_restore_wanted(p.ctrl.rec, pin_was_on)
                                                       : (mode == 0 ? p.ctrl.rec.wanted != 0 : mode == 1);
-  p.boot_on_wanted = on;
+  // A crash follows the saved wanted or a pending power cycle return, not the policy (Controller::boot, the same
+  // crash_wanted); read before the boot writes it off.
+  p.boot_on_wanted = p.boot_kind == plogic::BootKind::CRASH ? plogic::crash_wanted(p.ctrl.rec) : on;
   snap_();
   pin_boot(p.ctrl, p.boot_kind, on, now_ms(), ctx(), p.io, pin_was_held);
-  if (p.ctrl.cmd) p.receipt.observe(true, now_ms(), p.acct, plogic::Source::BOOT, 0, true);  // kept on: partial run
+  if (p.ctrl.cmd) {  // kept on through the upload restart: a partial run (its start was before the boot)
+    p.receipt.observe(true, now_ms(), p.acct, plogic::Source::BOOT, 0, true);
+    p.on_since = now_ms();  // the 60 s start-up grace of the load alerts counts from the boot
+    p.run_min.start_kept(p.on_since);
+  }
+  if (cycle_recorded) {
+    char buf[200];
+    snprintf(buf, sizeof(buf), "A restart came while a modem power cycle was recorded as running (it may not have "
+             "started or may have ended). Relay after the boot: %s", plogic::boot_relay_text(p.ctrl));
+    alert("modem cycle interrupted", buf);
+  }
   publish_relay_();
   p.booted = true;
-  ESP_LOGI(PX_TAG, "relay after the restart: %s%s (reset: %s, %s)", on ? "on" : "off",
+  ESP_LOGI(PX_TAG, "relay after the restart: %s%s (reset: %s, %s)",
+           p.ctrl.cmd || p.ctrl.boot_pending ? "on" : "off",
            p.ctrl.kept_pending   ? ", kept on through the upload restart"
            : p.ctrl.boot_pending ? " once the inputs are ready"
                                  : "",
@@ -2348,7 +2394,11 @@ inline void setup(const char *gotify_url, const char *gotify_ca, const char *act
   cal_publish_();
 }
 
+// on_shutdown: ESPHome runs it in every software restart (App.safe_reboot and App.reboot: a restart by hand, an upload,
+// Apply_unit), before the restart. a pending put-back of the update check record (glue/maint.h) is tried first,
+// so the final sync writes the old record, not a plan still queued (also when the put-back's own sync fails).
 inline void shutdown() {
+  if (upd_restore_at_() != 0) upd_restore_try_(now_ms());
   save_checkpoint_();
   global_preferences->sync();
 }
@@ -2474,7 +2524,7 @@ inline void schedule_tick() {
   bool synced = now.is_valid() && p.last_sync_ms != 0;
   auto r = p.sched.step(ev, n, ts, synced, plogic::sched_cfg_hash(sc), p.ctrl.user_acted, pick);
   if (p.sched.hw_dirty) {
-    plogic::SchedRecord rec{plogic::SCHED_VERSION, 0, p.sched.hw_min};
+    plogic::SchedRecord rec = plogic::sched_record(p.sched);
     if (p.sched_pref.save(&rec)) p.sched.hw_dirty = false;
   }
   if (r == plogic::Scheduler::ACT) {
@@ -2491,8 +2541,18 @@ inline void schedule_tick() {
       if (pick.ev.on && d.accepted && p.ctrl.cmd) p.ctrl.arm_stop(now_ms() + (uint64_t) (off_epoch - ts) * 1000);
     }
   } else if (r == plogic::Scheduler::SKIPPED) {
-    ESP_LOGI(PX_TAG, "schedule: missed %s (%s) not applied, the relay was switched by hand", pick.ev.on ? "on" : "off",
-             SLOT[pick.ev.slot]);
+    // A missed ON is never caught up after a resume (its cause named); a missed OFF is skipped only after a switch by
+    // hand in this boot.
+    const char *slot = SLOT[pick.ev.slot];
+    if (!pick.ev.on) {
+      ESP_LOGI(PX_TAG, "schedule: missed off (%s) not applied: the relay was switched by hand in this boot", slot);
+    } else if (p.sched.resume_cause == plogic::Scheduler::BOOT) {
+      ESP_LOGI(PX_TAG, "schedule: missed on (%s) skipped after the boot: no catch-up", slot);
+    } else if (p.sched.resume_cause == plogic::Scheduler::CLOCK_BACK) {
+      ESP_LOGI(PX_TAG, "schedule: missed on (%s) skipped after the clock came back: no catch-up", slot);
+    } else {
+      ESP_LOGI(PX_TAG, "schedule: missed on (%s) skipped after a clock jump: no catch-up", slot);
+    }
   }
   // The text: only on a time synced in this boot (as the schedules), each event at the minute it acts (ev_min).
   if (!synced) {

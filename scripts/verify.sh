@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Verification after a committed upload, with one monotonic 7 min deadline.
-# Checks, in this order: "Unit ID" is $UNIT (else fail, no rollback); /state.json of the new image: same unit, the
+# First the upload receipt (out/receipt.json), before the plug is asked: unit $UNIT, the sha256 and ELF of
+# out/firmware.ota.bin, transfer committed or started_unknown (lost end acknowledgement: read only, no rollback whatever
+# ROLLBACK says), preflight slot app_0 or app_1, or legacy (an older image, no /state.json: no slot comparison); else
+# fail (a --recovery upload has no slot proof). Then, in this order: "Unit ID" is $UNIT (else fail, no rollback); /state.json of the new image: same unit, the
 # full ELF digest of out/firmware.ota.bin (frozen by build.sh, its bytes checked again here), commissioned (the relay
 # may be on: it is held on through the upload restart), self-check state 2; /metrics with the unit login complete
 # (end marker, required samples valid) and 401 without it; a second /state.json 2 s later with the same boot and a
@@ -13,8 +16,7 @@
 # it. Fail: no rollback on wrong identity, telemetry, timeout,
 # layout or any doubt. Only a positively identified new image whose self-check failed (state 3) gets one upload of
 # the last verified image of this unit, under the same gates (upload.sh), followed by its own check (its full ELF in a
-# slot other than the one its own preflight saw; an older image only when it answers as the unit with
-# that layout text and no /state.json); the run still fails.
+# slot other than the one its own preflight saw, else unverified); the run still fails.
 # Usage: scripts/verify.sh   (UNIT, PLUG_IP, PLUG_JUMP, ESPHOME_IMAGE, LAST_GOOD_DIR; ROLLBACK=0 for a read-only
 # check after an uncertain transfer)
 set -eu
@@ -34,7 +36,24 @@ trap 'tunnel_close; rm -rf "$S"; lease_drop' EXIT
 ucurl > "$S/auth" || exit 1
 CHK() { python3 -I "$R/scripts/plugcheck.py" "$@"; }
 MAC="$(uget mac)" || exit 1
-PRE_SLOT="$(CHK field "$OUT/receipt.json" pre_slot 2>/dev/null || true)"
+# The receipt of the upload this run checks, before anything is asked of the plug or written to the receipt.
+rfile="$OUT/receipt.json"
+for kv in "unit=$UNIT" "upload_sha256=$sha" "upload_elf=$elf"; do
+  v="$(CHK field "$rfile" "${kv%%=*}")" || v=""
+  [ "$v" = "${kv#*=}" ] || { echo "FAIL: missing or mismatched upload receipt (${kv%%=*})"; exit 1; }
+done
+t="$(CHK field "$rfile" transfer)" || t=""
+case "$t" in
+  committed) ;;
+  started_unknown) ROLLBACK=0 ;;  # the end acknowledgement was lost: read only, never a rollback
+  *) echo "FAIL: no transfer recorded in the receipt (transfer ${t:-missing})"; exit 1 ;;
+esac
+PRE_SLOT="$(CHK field "$rfile" pre_slot)" || PRE_SLOT=""
+case "$PRE_SLOT" in
+  app_0|app_1) ;;
+  legacy) PRE_SLOT="" ;;  # an older image has no /state.json: no slot to compare
+  *) echo "FAIL: unknown preflight slot '$PRE_SLOT' (the upload saw no running slot)"; exit 1 ;;
+esac
 tunnel_open -L "127.0.0.1:18081:$PLUG:80"
 get() { curl -sS -m 5 --digest -K "$S/auth" -o "$S/r" -w '%{http_code}' "http://127.0.0.1:18081$1" 2>/dev/null || printf failed; }
 end=$((SECONDS + 420))
@@ -107,27 +126,16 @@ if [ "$upd" = 3 ]; then
   tunnel_open -L "127.0.0.1:18081:$PLUG:80"
   end=$((SECONDS + 420))
   # The full ELF of the kept image, in a slot other than the one the recovery upload's own preflight saw.
-  rslot="$(CHK field "$OUT/recovery-receipt.json" pre_slot 2>/dev/null || true)"
+  rslot="$(CHK field "$OUT/recovery-receipt.json" pre_slot)" || rslot=""
   receipt recovery=unverified
-  [ -n "$rslot" ] || fail "self-check of the new image failed; the recovery upload saw no slot before it"
+  case "$rslot" in
+    app_0|app_1) ;;
+    *) fail "self-check of the new image failed; the recovery preflight did not identify the running app slot" ;;
+  esac
   if poll_state "$lelf" "$rslot" && [ "$upd" = 2 ]; then
     receipt recovery=verified
     fail "self-check of the new image failed; the last verified image runs again and passed its self-check"
   fi
-  # A kept older image has no /state.json: its build text and update check state, only when the plug
-  # answers as this unit with the older layout text (no type columns) and no /state.json (404, or curl 52).
-  [ "$(get '/text_sensor/Unit%20ID')" = 200 ] && [ "$(CHK field "$S/r" state)" = "$UNIT" ] &&
-    [ "$(get '/text_sensor/Partition%20layout')" = 200 ] && rl="$(CHK field "$S/r" state)" &&
-    [[ "$rl" != *:* ]] && CHK layout work/PlugMG3-stock-2.2.0.csv "$rl" legacy >/dev/null ||
-    fail "self-check of the new image failed; the recovery image is not confirmed ($why)"
-  rc=0
-  sc="$(curl -sS -m 5 --digest -K "$S/auth" -o "$S/r" -w '%{http_code}' http://127.0.0.1:18081/state.json 2>/dev/null)" || rc=$?
-  [[ "$sc/$rc" = 404/0 || "$sc/$rc" = 000/52 ]] ||
-    fail "self-check of the new image failed; the recovery image is not confirmed (/state.json: HTTP $sc, curl $rc)"
-  b="$( [ "$(get '/text_sensor/Firmware%20build')" = 200 ] && CHK field "$S/r" state || true)"
-  u="$( [ "$(get '/sensor/Update%20check%20state')" = 200 ] && CHK field "$S/r" value || true)"
-  case "$b" in *"elf ${lelf:0:9}"*) [ "$u" = 2 ] && { receipt recovery=verified_legacy; fail "self-check of the new image failed; the last verified image runs again"; } ;; esac
-  receipt recovery=unverified
   fail "self-check of the new image failed; the recovery image is not confirmed ($why)"
 fi
 first_boot="$boot"

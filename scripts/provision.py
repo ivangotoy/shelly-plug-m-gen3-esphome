@@ -5,17 +5,22 @@ Runs inside the ESPHome image (aioesphomeapi). Modes:
 - default: connect with the unit key only (never the zero key), send the typed actions (web login, SSH login, SSH
   keys, SSH host key, access point password, Gotify token) and apply_unit. Every action answers success or the
   reason; one refusal stops the run. apply_unit is refused by the plug unless the relay is off and nothing is
-  pending. After it the plug must come back with a new boot (Uptime lower than before),
-  "Commissioned" on, "Unit ID" = name (and the MAC of the unit file when it has one).
+  pending. Its answer only requests the restart: the plug restarts 1 s later if maintenance still holds (and,
+  while an update check runs, the record with the planned restart is saved). The plug must then come back with a new
+  boot (Uptime lower than before), "Commissioned" on, "Unit ID" = name (and the MAC of the unit file when it has one).
 - --enroll: first key of a unit that has none. Only after the owner pressed the plug's button once while the relay
   is off (the plug opens its API to the all-zero key for 5 min then). Sets the unit key, reconnects with it,
   checks that the relay is off and continues as above.
 - --clear-key: asks the unit to take its key off. Only for the unit's MAC, with the relay off, no storage fault and
   no start pending (checked first; the plug's key guard undoes a change outside maintenance). The plug acknowledges
   the request; the final key state is not read back.
+- --repair-credentials: by hand only, alone (refused with any other provisioning flag). Only for the unit's MAC; sends
+  the plug's repair_credentials action and prints its answer: when a bad credential selector, bank or legacy key
+  refuses every apply, the plug rewrites its stored credentials from the set it reads now (no restart). "nothing to
+  repair" when nothing is wrong. Same maintenance state as apply_unit.
 The values are never printed. Usage:
   provision.py --unit /config/work/units/plugmg3.yaml --host 127.0.0.1 [--port 6053] [--no-apply] [--force]
-               [--enroll | --clear-key]
+               [--enroll | --clear-key | --repair-credentials]
 A commissioned unit with the expected name is left alone unless --force is given.
 """
 
@@ -143,8 +148,31 @@ async def main():
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--enroll", action="store_true", help="first key, after a button press on the plug")
     mode.add_argument("--clear-key", action="store_true", help="take the unit key off (maintenance state)")
+    mode.add_argument("--repair-credentials", action="store_true",
+                      help="rewrite the stored credentials from the set the plug reads (maintenance state)")
     a = ap.parse_args()
+    if a.repair_credentials and (a.no_apply or a.force):
+        fail("--repair-credentials takes no other provisioning flag")
     unit = load_unit(a.unit)
+    if a.repair_credentials:
+        cli = await keyed(a.host, a.port, unit, wait=30)
+        try:
+            check_mac(await cli.device_info(), unit)
+            _, services = await cli.list_entities_services()
+            svc = next((s for s in services if s.name == "repair_credentials"), None)
+            if svc is None:
+                fail("the plug has no action repair_credentials (old image?)")
+            r = await cli.execute_service(svc, {}, return_response=True)
+        finally:
+            await cli.disconnect()
+        why = getattr(r, "error_message", "") or ""
+        if r is not None and r.success:
+            print("repair_credentials: credentials rewritten from the set the plug reads (no restart)")
+        elif why == "nothing to repair":
+            print("repair_credentials: nothing to repair")
+        else:
+            fail(f"repair_credentials: refused ({why or 'no answer'})")
+        return
     if a.clear_key:
         cli = await keyed(a.host, a.port, unit, wait=30)
         try:
@@ -195,7 +223,7 @@ async def main():
     t0 = time.monotonic()
     await call(cli, by_name["apply_unit"], {})
     await cli.disconnect()
-    print("apply_unit accepted: the plug restarts")
+    print("apply_unit accepted: restart requested (the plug restarts in 1 s if maintenance still holds)")
     deadline = t0 + RESTART_WAIT
     await asyncio.sleep(5)
     while time.monotonic() < deadline:

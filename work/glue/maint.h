@@ -32,42 +32,71 @@ inline const char *request_restart(bool now = true) {
   return nullptr;
 }
 
-// "apply_unit" (API action): restart so the provisioned values act. Only with a value provisioned in this boot and
-// under maintenance; otherwise nothing happens (no restart that could look like a completed provisioning).
+// "apply_unit" (API action): restart so the provisioned values act. Only with a value provisioned in this boot, the
+// unit key, no failed staging write or boot cleanup in this boot and under maintenance; otherwise nothing happens (no
+// restart that could look like a completed provisioning).
 // apply_unit answers first (API action response), then restarts 1 s later if maintenance still holds.
 inline uint64_t &apply_reboot_at_() {
   static uint64_t t = 0;
   return t;
 }
+// The time of the next try to save the update check record of RAM (upd_restore_try_): after a planned restart was
+// cancelled with neither the plan nor the old record saved (apply_unit_tick_), or after the boot's save of the record
+// failed (boot() in plug_ext.h); 0 when none is pending.
+inline uint64_t &upd_restore_at_() {
+  static uint64_t t = 0;
+  return t;
+}
 inline bool apply_unit() {
-  auto &p = P();
   prov_err_() = "";
+  if (U().stage_bad) {
+    ESP_LOGW(PX_TAG, "apply_unit refused: incomplete staging, restart before provisioning");
+    prov_err_() = "incomplete staging, restart before provisioning";
+    return false;
+  }
   if (!U().pending) {
     ESP_LOGW(PX_TAG, "apply_unit refused: nothing provisioned in this boot");
     prov_err_() = "nothing provisioned in this boot";
     return false;
   }
-  const char *why = maint_block_();
+  const char *why = api_key_set() ? maint_block_() : "no unit key";
   if (why != nullptr) {
     ESP_LOGW(PX_TAG, "apply_unit refused: %s", why);
     prov_err_() = why;
     return false;
   }
-  if (plogic::upd_plan(p.upd, now_ms()) && !(p.upd_pref.save(&p.upd) && p.upd_pref.sync())) {
-    ESP_LOGW(PX_TAG, "apply_unit refused: update check record not saved");
-    prov_err_() = "update check record not saved";
+  if (upd_restore_at_() != 0) {  // checked before the commit: no credentials applied without their restart
+    why = "update check record not saved yet, retry later";
+    ESP_LOGW(PX_TAG, "apply_unit refused: %s", why);
+    prov_err_() = why;
     return false;
   }
-  if (!prov_commit_staged_()) {  // The staged values into place as one set (glue/creds.h), else no restart
-    ESP_LOGE(PX_TAG, "apply_unit refused: staged values not committed");
-    prov_err_() = "staged values not committed";
+  bool unconfirmed = false;
+  if (!prov_commit_staged_(&unconfirmed)) {  // The staged values into place as one set (glue/creds.h)
+    // No restart either way; the selector written but not read back may already name the new set.
+    why = unconfirmed ? "credential change unconfirmed, verify before retry" : "staged values not committed";
+    ESP_LOGE(PX_TAG, "apply_unit refused: %s", why);
+    prov_err_() = why;
     return false;
   }
   ESP_LOGI(PX_TAG, "apply_unit: restarting in 1 s");
   apply_reboot_at_() = now_ms() + 1000;
   return true;
 }
+// The record in RAM (the old record put back, or the boot's; it never holds a plan that was not saved): saved and
+// synced, else tried again in SAVE_RETRY_MS.
+inline void upd_restore_try_(uint64_t now) {
+  auto &p = P();
+  if (p.upd_pref.save(&p.upd) && p.upd_pref.sync()) {
+    if (upd_restore_at_() != 0) ESP_LOGW(PX_TAG, "update check record: saved after retry");
+    upd_restore_at_() = 0;
+  } else {
+    upd_restore_at_() = now + plogic::SAVE_RETRY_MS;
+    ESP_LOGE(PX_TAG, "update check record: save failed, retried in 10 s and before a restart");
+  }
+}
 inline void apply_unit_tick_() {
+  if (upd_restore_at_() != 0 && now_ms() >= upd_restore_at_()) upd_restore_try_(now_ms());
   uint64_t &t = apply_reboot_at_();
   if (t == 0 || now_ms() < t) return;
   t = 0;
@@ -76,7 +105,47 @@ inline void apply_unit_tick_() {
     ESP_LOGW(PX_TAG, "apply_unit: restart cancelled: %s", why);
     return;
   }
+  // The restart is marked planned only now, right before it, so a refused apply or a cancelled restart never
+  // leaves the mark for a later unplanned boot. Not saved: the old record is put back and the restart is cancelled.
+  // A failed write stays queued in ESPHome's preferences and a later sync writes it (as apply_schedule in plug_ext.h
+  // and DevIo::save in glue/io.h), and a sync that answers false may still have written the plan (another queued
+  // record failed): after a failed put-back the plan can be in flash or still queued, and a later unplanned boot would
+  // count as planned and keep the used check time. So the put-back stays pending and is tried again from this tick
+  // every SAVE_RETRY_MS (as the relay record's retry) until saved and synced; meanwhile apply_unit is refused, so no
+  // new plan is made. A restart meanwhile tries it once more first (shutdown() in plug_ext.h, before the final sync).
+  auto &p = P();
+  plogic::UpdRecord plan = p.upd;
+  if (plogic::upd_plan(plan, now_ms())) {
+    if (!(p.upd_pref.save(&plan) && p.upd_pref.sync())) {
+      upd_restore_try_(now_ms());
+      ESP_LOGE(PX_TAG, "apply_unit: credentials applied, restart cancelled: update check record not saved");
+      return;
+    }
+    p.upd = plan;
+  }
   App.safe_reboot();
+}
+
+// "repair_credentials" (API action, by hand): the recovery when the credential reader has a note (a selector that is
+// not valid, a selected bank that is not readable, a legacy key that cannot be read), which refuses every apply. The
+// same guards as apply_unit (the unit key, maintenance, no failed staging write or boot cleanup in this boot); then
+// the stored credentials are rewritten from the set the reader verifies now (glue/creds.h cred_repair_). No restart:
+// the set in use does not change. With no note it answers "nothing to repair" and writes nothing.
+inline bool repair_credentials() {
+  prov_err_() = "";
+  const char *why = U().stage_bad ? "incomplete staging, restart before provisioning"
+                    : api_key_set()  ? maint_block_()
+                                     : "no unit key";
+  if (why == nullptr) {
+    bool unconfirmed = false, nothing = false;
+    if (cred_repair_(&unconfirmed, &nothing)) return true;
+    why = nothing       ? "nothing to repair"
+          : unconfirmed ? "credential change unconfirmed, verify before retry"
+                        : "credentials not repaired";
+  }
+  ESP_LOGW(PX_TAG, "repair_credentials: %s", why);
+  prov_err_() = why;
+  return false;
 }
 
 // Update admission, asked by the OTA gate (components/ota_key_required) on every loop before the native

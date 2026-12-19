@@ -1,7 +1,10 @@
 from pathlib import Path
 import tempfile, os, subprocess
 # The glue of plug_ext.h is compiled from its fragments under work/glue (no text extraction). SSH and the
-# scrape handler are still taken from their component sources.
+# scrape handler are still taken from their component sources, the result branch of alert_pump_, the NVS count
+# (nvs_tick_, before a history slot), the boot line of the relay the boot report says was wanted, the boot lines
+# that seed a run kept on through the upload restart, the boot lines of the update check record and shutdown() from
+# plug_ext.h.
 def extract_ssh(name):
     return extract(name,Path("work/components/ssh_console/ssh_console.cpp").read_text())
 def extract_prom(name):
@@ -10,12 +13,60 @@ def extract(name,ext):
     start = ext.index(name)
     end = ext.index("\n}", start) + 2
     return ext[start:end] + (";" if ext[end:end+1] == ";" else "") + "\n"
+# The result branch of alert_pump_ in plug_ext.h, up to the idle check.
+pext = Path("work/plug_ext.h").read_text()
+pump_at = pext.index("  if (p.sender.state.load() == 2) {", pext.index("inline void alert_pump_("))
+pump_result = pext[pump_at:pext.index("  if (!p.sender.idle()) return;", pump_at)]
+# The command state of the SSH console (header members from the request phases through the restart), for the
+# restart and relay harness.
+sshh = Path("work/components/ssh_console/ssh_console.h").read_text()
+# The boot lines of plug_ext.h right after pin_boot that seed the run of a relay kept on through the upload restart.
+seed_at = pext.index("\n", pext.index("  pin_boot(p.ctrl, p.boot_kind, on, now_ms(), ctx(), p.io, pin_was_held);")) + 1
+kept_seed = pext[seed_at:pext.index("  if (cycle_recorded) {", seed_at)]
+# The boot line of plug_ext.h that keeps the relay state the boot wanted (the boot report reads it).
+wanted_at = pext.index("  p.boot_on_wanted = ")
+boot_wanted = pext[wanted_at:pext.index("\n", wanted_at) + 1]
+# The boot lines of plug_ext.h that load the update check record and save the boot's change to it.
+upd_boot_at = pext.index("  bool upd_changed = false;")
+upd_boot_lines = pext[upd_boot_at:pext.index("\n", pext.index('p.upd_why = "restart during the check";', upd_boot_at)) + 1]
+ssh_state = sshh[sshh.index("  // One request of the console to the main loop"):sshh.index("\n", sshh.index("  uint32_t restart_at_{0};")) + 1]
 src = r'''
 #include "test_logic.cpp"
 #include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <functional>
+#include <thread>
+#include <cerrno>
+#include <climits>
 #include <array>
 #include <map>
-namespace r2 {
+#include <new>
+// Array allocations without exceptions (the task list harness): the next one can be refused, and the blocks handed out
+// are counted until delete[], with the scheduler depth at each allocation.
+namespace alloc_watch {
+int refuse_in=-1;  // >= 0: this many more succeed, then one is refused
+int live=0, bad_depth=0;
+int *depth=nullptr;  // the fake scheduler's depth, while a harness watches
+void *blocks[16];
+}
+void *operator new[](size_t n, const std::nothrow_t &) noexcept {
+  using namespace alloc_watch;
+  if(depth && *depth!=0) bad_depth++;
+  if(refuse_in==0){refuse_in=-1; return nullptr;}
+  if(refuse_in>0) refuse_in--;
+  void *b=::operator new(n, std::nothrow);
+  if(b && depth) for(void *&s:blocks) if(!s){s=b; live++; break;}
+  return b;
+}
+void operator delete[](void *b) noexcept {
+  using namespace alloc_watch;
+  if(b && depth && *depth!=0) bad_depth++;
+  for(void *&s:blocks) if(b && s==b){s=nullptr; live--;}
+  ::operator delete(b);
+}
+void operator delete[](void *b, size_t) noexcept {::operator delete[](b);}
+namespace harness_glue {
 template<class... A> void log_sink_(A&&...) {}
 static const char *const PX_TAG = "t";
 #define ESP_LOGI(...) log_sink_(__VA_ARGS__)
@@ -33,10 +84,37 @@ struct Time {
   static Time from_epoch_local(time_t){return {};}
 } ntp_time;
 using ESPTime=Time;
+// disk is what a load reads back; stale: save answers true but the flash keeps the old value; refuse: save answers
+// false although the flash takes the value.
+// queue: ESPHome's preferences as plug_ext.h (apply_schedule) and glue/io.h (DevIo::save) describe them: save()
+// queues the bytes (a second save replaces them), sync() writes the queue, a failed write stays queued and a later
+// sync (flush) writes it. saves: the outcome of the next saves, one character each ('o' queued, 'd' answered false,
+// nothing queued); syncs: of the next syncs ('o' written, 'w' written but answered false (another queued record
+// failed), 'f' answered false, nothing written); when empty, every save is queued and good decides each sync.
 struct Pref {
-  bool good=true;
-  template<typename T> bool save(T*) {return true;}
-  bool sync(){return good;}
+  bool good=true, stale=false, refuse=false;
+  bool queue=false, have=false; std::string saves, syncs;
+  std::vector<unsigned char> disk, pend;
+  static char next_(std::string& s, char dflt){if(s.empty()) return dflt; char c=s[0]; s.erase(0,1); return c;}
+  template<typename T> bool save(T* v) {
+    if(queue){
+      if(next_(saves,'o')=='d') return false;
+      pend.resize(sizeof(T)); memcpy(pend.data(),v,sizeof(T)); have=true; return true;
+    }
+    if(!stale){disk.resize(sizeof(T)); memcpy(disk.data(),v,sizeof(T));}
+    return !refuse;
+  }
+  bool sync(){
+    if(!queue) return good;
+    char c=next_(syncs,good?'o':'f');
+    if(c!='f' && have){disk=pend; have=false;}
+    return c=='o';
+  }
+  void flush(){if(have){disk=pend; have=false;}}
+  template<typename T> bool load(T* v) {
+    if(disk.size()!=sizeof(T)) return false;
+    memcpy(v,disk.data(),sizeof(T)); return true;
+  }
 };
 namespace number {struct Number {float state; void write_name_to(char* b,size_t){*b=0;}};}
 struct Mail {
@@ -48,7 +126,7 @@ struct Mail {
 struct Fixture {
   Mail remote{}; bool pair_import=false; number::Number* revert_n=nullptr; float revert_v=0;
   bool booted=true, safe_mode=false, led_have=false; uint64_t enroll_until=0;
-  bool nvs_known=false; unsigned nvs_free=0;
+  bool nvs_known=false; unsigned nvs_used=0, nvs_free=0;
   Inputs in{}; Protection prot{}; Controller ctrl{}; MockIo io{};
   uint64_t on_since=0, net_grace_until=0; LoadAbsent labs{}; RunMin run_min{}; LoadLearn learn=learn_blank();
   Standby standby{}; DoneDetector done{}; Pref learn_pref,upd_pref,net_pref,cnt_pref;
@@ -58,13 +136,15 @@ struct Fixture {
   Accounting acct{}; bool acct_ready=true; EnergyCounter ec{}; PulseScale pscale{};
   struct {float gp=1;} cal; float price=0;
   RunReceipt receipt{};
+  BootKind boot_kind=BootKind::CRASH; bool boot_on_wanted=false;
 } f;
 Fixture& P(){return f;}
 uint64_t t=0;
 uint64_t now_ms(){return t;}
 bool unit_commissioned(){return true;}
-bool api_key_set(){return true;}
-struct UnitStub {bool pending=false;} unit_stub;
+bool key_set=true;
+bool api_key_set(){return key_set;}
+struct UnitStub {bool pending=false, stage_bad=false;} unit_stub;
 UnitStub& U(){return unit_stub;}
 bool clock_valid(){return ntp_time.valid;}
 int64_t epoch_now(){return ntp_time.valid?ntp_time.timestamp:0;}
@@ -186,15 +266,50 @@ int xTaskCreate(void (*)(void*),const char*,int,void*,int,void**){return pdPASS;
 void xTaskNotifyGive(void*){}
 esp_http_client_config_t config{};
 const char* reply="";
-void* esp_http_client_init(esp_http_client_config_t* c){config=*c; return &config;}
-int esp_http_client_set_header(void*,const char*,const char*){return 0;}
-int esp_http_client_set_post_field(void*,const char*,int){return 0;}
+// The failure paths of the alert POST, set per test (HttpReset). The defaults are today's server: init and the
+// headers work, perform delivers `reply`, the status is 200. The error values are those of ESP-IDF v6.1.1
+// (esp_http_client.h, esp_tls_errors.h); the handshake value is only a distinct stand-in.
+#define ESP_ERR_HTTP_CONNECT 0x7002
+#define ESP_ERR_HTTP_EAGAIN 0x7007
+#define ESP_ERR_HTTP_CONNECTION_CLOSED 0x7008
+#define ESP_ERR_HTTP_READ_TIMEOUT 0x700b
+#define ESP_ERR_HTTP_INCOMPLETE_DATA 0x700c
+#define ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME 0x8001
+#define ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST 0x8004
+#define ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT 0x8006
+#define ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED 0x8019
+struct HttpX {
+  bool init_null=false, post_fail=false; int header_fail=0;  // header_fail: the n-th set_header call fails
+  int err=0, status=200, tls=0, tls_code=0, tls_flags=0, sock_errno=0;
+  int headers=0, performs=0, getters=0, late_getters=0, cleanups=0;  // late_getters: called after cleanup
+} httpx;
+struct HttpReset {HttpReset(){httpx=HttpX{};} ~HttpReset(){httpx=HttpX{};}};
+void* esp_http_client_init(esp_http_client_config_t* c){config=*c; return httpx.init_null?nullptr:&config;}
+int esp_http_client_set_header(void*,const char*,const char*){return ++httpx.headers==httpx.header_fail?-1:0;}
+int esp_http_client_set_post_field(void*,const char*,int){return httpx.post_fail?-1:0;}
 int esp_http_client_perform(void*){
+  httpx.performs++;
+  if(httpx.err) return httpx.err;
   esp_http_client_event_t e{config.user_data,HTTP_EVENT_ON_DATA,nullptr,nullptr,reply,int(strlen(reply))};
   return config.event_handler(&e);
 }
-int esp_http_client_get_status_code(void*){return 200;}
-void esp_http_client_cleanup(void*){}
+int esp_http_client_get_status_code(void*){return httpx.status;}
+esp_err_t esp_http_client_get_and_clear_last_tls_error(void*,int* code,int* flags){
+  httpx.getters++; httpx.late_getters+=httpx.cleanups;
+  *code=httpx.tls_code; *flags=httpx.tls_flags; int e=httpx.tls; httpx.tls=httpx.tls_code=httpx.tls_flags=0; return e;}
+int esp_http_client_get_errno(void*){httpx.getters++; httpx.late_getters+=httpx.cleanups; return httpx.sock_errno;}
+void esp_http_client_cleanup(void*){httpx.cleanups++;}
+const char* esp_err_to_name(esp_err_t e){
+  switch(e){
+    case ESP_OK: return "ESP_OK";
+    case ESP_ERR_HTTP_CONNECT: return "ESP_ERR_HTTP_CONNECT";
+    case ESP_ERR_HTTP_EAGAIN: return "ESP_ERR_HTTP_EAGAIN";
+    case ESP_ERR_HTTP_CONNECTION_CLOSED: return "ESP_ERR_HTTP_CONNECTION_CLOSED";
+    case ESP_ERR_HTTP_READ_TIMEOUT: return "ESP_ERR_HTTP_READ_TIMEOUT";
+    case ESP_ERR_HTTP_INCOMPLETE_DATA: return "ESP_ERR_HTTP_INCOMPLETE_DATA";
+    default: return "UNKNOWN ERROR";
+  }
+}
 #define RTC_NOINIT_ATTR
 struct Hist {int nvs=1; bool nvs_ok=true; int write_fail=0;} hist_obj;
 Hist& hist(){return hist_obj;}
@@ -203,9 +318,18 @@ constexpr auto HIST_VERSION=1u;
 #define PLUG_GLUE_INSIDE
 #include "glue/io.h"
 inline void save_took_(uint32_t){}
+int step_reseeds=0, step_edges=0;  // re-seeds of the load step log (plug_ext.h, history), those as a relay edge
+namespace hist_ns {inline void step_reseed(bool relay_edge){step_reseeds++; step_edges+=relay_edge;}}
 #include "glue/ctl.h"
 const char *&prov_err_(){static const char *e="";return e;}
-bool prov_commit_staged_(){return true;}
+bool commit_ok=true;  // false: the staged values are refused (glue/creds.h)
+bool commit_unsure=false;  // with commit_ok false: the selector was written but not read back
+bool prov_commit_staged_(bool *unconfirmed=nullptr){if(unconfirmed) *unconfirmed=commit_unsure; return commit_ok;}
+// The credential repair (glue/creds.h, tested in provision_store.cpp): repairs counts the calls; repair_none: the
+// reader has no note.
+int repairs=0; bool repair_none=false;
+bool cred_repair_(bool *unconfirmed=nullptr,bool *nothing=nullptr){
+  repairs++; if(unconfirmed) *unconfirmed=false; if(nothing) *nothing=repair_none; return !repair_none;}
 namespace noise { using psk_t=std::array<uint8_t,32>;
 struct Ctx {bool has=false; psk_t k{}; bool has_psk() const {return has;} void load_psk(psk_t& o) const {o=k;}}; }
 namespace api { struct Server {noise::Ctx ctx; noise::psk_t saved{}, flash{}; bool pend=false; int saves=0;
@@ -224,6 +348,10 @@ bool cred_value_(Cred c,char* out,size_t n){
   if(c!=Cred::AP_PASS||it==unit_nvs.end()||it->second.empty()){out[0]=0; return false;}
   snprintf(out,n,"%s",it->second.c_str()); return true;}
 #include "glue/maint.h"
+// The minute energy of the history (plug_ext.h): the last call from on_energy and the number of calls.
+struct MinuteCall {uint64_t ms; int64_t epoch; bool dated, back; uint32_t d;} minute_call{}; int minute_calls=0;
+namespace hist_ns {inline void energy_minute(uint64_t ms,int64_t epoch,bool dated,bool back,uint32_t d){
+  minute_call={ms,epoch,dated,back,d}; minute_calls++;}}
 #include "glue/energy.h"
 inline bool month_partial_(){return false;}
 #include "glue/upd.h"
@@ -233,18 +361,44 @@ inline bool month_partial_(){return false;}
 #include "glue/sender.h"
 #include "glue/hist_types.h"
 #include "glue/hist_open.h"
+int load_hours=1;  // hours in the previous format's record
 struct Preferences {
   template<typename T> Preferences make_preference(uint32_t,bool){return {};}
-  bool load(HistData* h){h->version=1; h->hours[0]={3600000,1,1}; return true;}
+  bool load(HistData* h){
+    *h=HistData{}; h->version=1;
+    for(int k=0;k<load_hours;k++) h->hours[k]={3600000u*(k+1),1,1};
+    return true;
+  }
+  bool sync(){f.upd_pref.flush(); return true;}  // writes every queued record (shutdown())
 } gprefs;
 auto* global_preferences=&gprefs;
 bool marked=false;
-int blob_calls=0;
+int blob_calls=0, stats_calls=0;
+bool blob_ok=false;  // slot writes succeed and use their entries in the stats double below
+int blob_fail_at=0;  // > 0: that slot write fails after using its entries
 int nvs_get_u8(int,const char*,uint8_t*){return -1;}
 int nvs_set_u8(int,const char*,uint8_t){marked=true;return ESP_OK;}
-int nvs_set_blob(int,const char*,void*,size_t){blob_calls++;return -1;}
+int nvs_set_blob(int,const char*,void*,size_t);
 int nvs_commit(int){return ESP_OK;}
 uint32_t day_key_(ESPTime){return 0;}
+// The NVS count of plug_ext.h (nvs_tick_) against a stats double: stats_rc is its result, stats_avail the available
+// entries it reports (also on an error, as partial counters).
+struct nvs_stats_t {size_t used_entries, free_entries, available_entries, total_entries, namespace_count;};
+int stats_rc=ESP_OK; size_t stats_avail=300;
+int nvs_get_stats(const char*,nvs_stats_t* st){
+  stats_calls++; *st=nvs_stats_t{100,stats_avail+126,stats_avail,1386,3}; return stats_rc;
+}
+int nvs_set_blob(int,const char*,void*,size_t){
+  blob_calls++;
+  if(!blob_ok) return -1;
+  stats_avail-=3; return blob_calls==blob_fail_at ? -1 : ESP_OK;
+}
+''' + extract("inline void nvs_tick_() {", pext) + extract("inline void shutdown() {", pext) + r'''
+// A boot (the update check lines of boot(), build "a"): RAM lost, the record read from flash.
+static void upd_boot_lines_(){
+  f.upd=UpdRecord{}; f.upd_now=Upd::NONE; f.upd_why=""; upd_restore_at_()=0; f.upd_pref.have=false;
+  auto &p=P(); const char *elf="a";
+''' + upd_boot_lines + r'''}
 #include "glue/hist_slots.h"
 void pair_at(uint64_t ms,float v=230,float w=0,float temp=40){
   f=Fixture{}; t=ms;
@@ -392,20 +546,20 @@ TEST(netprobe_local_failure){
 struct Probe {
   NetGuard g{}; NetBudget b=net_blank(); uint64_t ms=300000;
   NetAct run(NetRound r,bool permit=true){
-    ms+=30000; return g.round(r,ms,S2_EPOCH+ms/1000,true,permit,"",b);
+    ms+=30000; return g.round(r,ms,NET_EPOCH+ms/1000,true,permit,"",b);
   }
-  void arm(){for(int j=0;j<11;j++) run(s2_ok());}
+  void arm(){for(int j=0;j<11;j++) run(round_ok());}
 };
 TEST(netprobe_silent_modem){
   Probe p; for(int j=0;j<11;j++) p.run({true,false,true,true}); CHECK(!p.g.armed);
 }
 TEST(netprobe_no_banked_time){
-  Probe p; p.arm(); for(int j=0;j<20;j++) p.run(s2_modem_down(),false);
-  CHECK(p.run(s2_modem_down())!=NetAct::CYCLE);
+  Probe p; p.arm(); for(int j=0;j<20;j++) p.run(round_modem_down(),false);
+  CHECK(p.run(round_modem_down())!=NetAct::CYCLE);
 }
 TEST(probe_after_long_gap){
-  Probe p; p.arm(); for(int j=0;j<19;j++) p.run(s2_modem_down());
-  p.ms+=3600000; CHECK(p.run(s2_modem_down())!=NetAct::CYCLE);
+  Probe p; p.arm(); for(int j=0;j<19;j++) p.run(round_modem_down());
+  p.ms+=3600000; CHECK(p.run(round_modem_down())!=NetAct::CYCLE);
 }
 // Network observer (glue/watchdog.h), shared AP monitor: today's behaviour.
 struct WdRun {
@@ -478,9 +632,9 @@ TEST(watchdog_pause_drops_ping_of_before){
   CHECK(r.w.lost && alert_titles.size()==1 && alert_titles[0]=="network lost");
 }
 TEST(sync_lockout_reset){
-  Probe p; p.b.attempts[0]=S2_EPOCH; p.b.attempts[1]=S2_EPOCH+60;
+  Probe p; p.b.attempts[0]=NET_EPOCH; p.b.attempts[1]=NET_EPOCH+60;
   p.b.lockout=1; p.b.check=net_check(p.b); p.g.reset_lockout(p.b);
-  CHECK(net_attempts_24h(p.b,S2_EPOCH+120)==2);
+  CHECK(net_attempts_24h(p.b,NET_EPOCH+120)==2);
 }
 TEST(upd_deadline){
   const char* why="";
@@ -531,7 +685,7 @@ static int post_settings_(SettingsHandler &h, const char *q, size_t total, bool 
   if(!authed){a.send(401,"text/plain",""); return a.rc;}
   h.handleRequest(&a); return a.rc;
 }
-TEST(Q2_settings_route_matrix){
+TEST(settings_route_matrix){
   SettingsHandler h;
   CHECK(post_settings_(h,"apply=0",4096)==200 && submitted==2 && sub_body.size()==4096 && sub_from=="");
   CHECK(post_settings_(h,"apply=1&check=0123abcd&from=plugmg3-a1b2c3",2)==200 && submitted==3 &&
@@ -550,7 +704,7 @@ TEST(Q2_settings_route_matrix){
   CHECK(post_settings_(h,"apply=0",2)==200 && submitted==2);
 }
 // GET /trip_trace: a loop job (7) like /state.json, no arguments and no body.
-TEST(N3_trip_trace_route){
+TEST(trip_trace_route){
   SettingsHandler h; AsyncWebServerRequest a{"/trip_trace"};
   a.query=""; submitted=0; h.handleRequest(&a); CHECK(submitted==7);
   a.query="x=1"; a.rc=0; submitted=0; h.handleRequest(&a); CHECK(submitted==0 && a.rc==400);
@@ -565,12 +719,49 @@ TEST(trip_candidate_leak){
 }
 TEST(no_open_after_failed_sync){
   Probe trace; trace.arm();
-  for(int j=0;j<20;j++) trace.run(s2_modem_down());
+  for(int j=0;j<20;j++) trace.run(round_modem_down());
   pair_at(trace.ms+30000); CHECK(close_now()); f.sched.clock=ClockState::SYNCED;
   f.net=trace.g; f.net_budget=trace.b; f.net_pref.good=false;
-  ntp_time.timestamp=int(S2_EPOCH+t/1000);
+  ntp_time.timestamp=int(NET_EPOCH+t/1000);
   auto &np=npinger(); np.running=true; np.idx=4; np.ok[0]=true;
   net_tick_(t); CHECK(f.ctrl.cmd && f.io.pin_off==0 && !f.ctrl.ret_active);
+}
+// The attempt record must read back as saved before the relay opens: a save that leaves the old valid record in
+// flash (synced, but not this attempt) refuses the cycle, so a restart cannot lose the counted attempt.
+static void net_cycle_due_(bool stale){
+  Probe trace; trace.arm();
+  for(int j=0;j<20;j++) trace.run(round_modem_down());
+  pair_at(trace.ms+30000); CHECK(close_now()); f.sched.clock=ClockState::SYNCED;
+  f.net=trace.g; f.net_budget=trace.b;
+  CHECK(f.net_pref.save(&f.net_budget) && net_ok(f.net_budget));  // the record before this attempt
+  f.net_pref.stale=stale;
+  ntp_time.timestamp=int(NET_EPOCH+t/1000);
+  auto &np=npinger(); np.running=true; np.idx=4; np.ok[0]=true;
+}
+TEST(net_cycle_refused_when_attempt_record_reads_back_stale){
+  net_cycle_due_(true);
+  net_tick_(t); CHECK(f.ctrl.cmd && f.io.pin_off==0 && !f.ctrl.ret_active);
+  CHECK(!net_budget_save_(true));  // the attempt still counts in RAM, flash has the old record
+}
+TEST(net_cycle_runs_when_attempt_record_reads_back){
+  net_cycle_due_(false);
+  net_tick_(t); CHECK(f.io.pin_off==1 && f.ctrl.ret_active);
+  NetBudget back{}; CHECK(f.net_pref.load(&back) && memcmp(&back,&f.net_budget,sizeof back)==0);
+  CHECK(net_budget_save_(true));
+}
+// A save that reports a failure is a failed record even when the flash reads back the same bytes: no cycle.
+TEST(net_cycle_refused_when_attempt_save_reports_failure){
+  net_cycle_due_(false);
+  f.net_pref.refuse=true;
+  net_tick_(t); CHECK(f.ctrl.cmd && f.io.pin_off==0 && !f.ctrl.ret_active);
+  CHECK(!net_budget_save_(true));
+}
+// A record that fails its own check is never confirmed, also when the flash holds exactly those bytes.
+TEST(net_budget_sync_refuses_record_failing_its_check){
+  f=Fixture{}; f.net_budget=net_blank(); f.net_budget.check^=1;
+  CHECK(!net_budget_save_(true));
+  f.net_budget=net_blank();
+  CHECK(net_budget_save_(true));
 }
 TEST(positive_good_close){
   pair_at(18000); CHECK(close_now() && f.io.pin_on==1);
@@ -658,6 +849,143 @@ TEST(unit_apply_dirty) {
   unit_stub.pending=false; apply_reboot_at_()=0;
   CHECK(!accepted && !scheduled && clean && !restarted);
 }
+// The planned-restart mark of the self-check is saved only right before the apply restart: a refused apply or a
+// cancelled restart leaves the record unplanned, so a later unplanned boot is still a restart during the check.
+static void apply_with_check_running_(uint64_t ms){
+  pair_at(ms); bool ch;
+  upd_boot(f.upd,false,"x",ch); upd_boot(f.upd,true,"a",ch);
+  CHECK(f.upd.state==(uint8_t)Upd::RUNNING && f.upd_pref.save(&f.upd));
+  unit_stub.pending=true; apply_reboot_at_()=0; commit_ok=true;
+}
+static bool upd_disk_planned_(){UpdRecord back{}; CHECK(f.upd_pref.load(&back)); return back.planned!=0;}
+static bool apply_tick_restarts_(){bool r=false; try{apply_unit_tick_();}catch(int){r=true;} return r;}
+static void apply_cleanup_(){
+  unit_stub=UnitStub{}; apply_reboot_at_()=0; upd_restore_at_()=0; commit_ok=true; commit_unsure=false; key_set=true;
+}
+TEST(apply_refused_commit_leaves_check_unplanned){
+  apply_with_check_running_(160000); commit_ok=false;
+  CHECK(!apply_unit() && apply_reboot_at_()==0);
+  CHECK(!f.upd.planned && !upd_disk_planned_() && upd_window(f.upd)==UPD_WINDOW_MS);
+  apply_cleanup_();
+}
+// A staging write or the boot cleanup failed in this boot: apply commits nothing until a restart.
+TEST(apply_refused_while_staging_incomplete){
+  apply_with_check_running_(160000); unit_stub.stage_bad=true;
+  CHECK(!apply_unit() && apply_reboot_at_()==0);
+  CHECK(std::string(prov_err_())=="incomplete staging, restart before provisioning");
+  unit_stub.pending=false;  // the failed write was the first of this boot, or the boot cleanup failed
+  CHECK(!apply_unit() && apply_reboot_at_()==0);
+  CHECK(std::string(prov_err_())=="incomplete staging, restart before provisioning");
+  apply_cleanup_();
+}
+// The unit key is checked again at apply, not only by the setters.
+TEST(apply_refused_without_unit_key){
+  apply_with_check_running_(160000); key_set=false;
+  CHECK(!apply_unit() && apply_reboot_at_()==0 && std::string(prov_err_())=="no unit key");
+  apply_cleanup_();
+}
+// A selector written but not read back: the outcome is unknown, so no restart and no "not committed".
+TEST(apply_unconfirmed_selector_reported_as_such){
+  apply_with_check_running_(160000); commit_ok=false; commit_unsure=true;
+  CHECK(!apply_unit() && apply_reboot_at_()==0);
+  std::string e=prov_err_();
+  CHECK(e.find("unconfirmed")!=std::string::npos && e.find("not committed")==std::string::npos);
+  apply_cleanup_();
+}
+TEST(apply_restart_cancelled_leaves_check_unplanned){
+  apply_with_check_running_(160000);
+  CHECK(apply_unit() && apply_reboot_at_()!=0 && close_now());
+  t+=1000; CHECK(!apply_tick_restarts_());
+  CHECK(!f.upd.planned && !upd_disk_planned_() && upd_window(f.upd)==UPD_WINDOW_MS);
+  apply_cleanup_();
+}
+TEST(apply_restart_plans_check_right_before_reboot){
+  apply_with_check_running_(160000);
+  CHECK(apply_unit() && !f.upd.planned && !upd_disk_planned_());
+  t=170000; CHECK(apply_tick_restarts_());
+  UpdRecord back{}; CHECK(f.upd_pref.load(&back) && back.planned && back.used2s==85 && f.upd.planned);
+  bool ch; CHECK(upd_boot(back,true,"a",ch)==Upd::RUNNING && upd_window(back)==UPD_WINDOW_MS-170000);
+  apply_cleanup_();
+}
+TEST(apply_restart_cancelled_when_plan_not_saved){
+  apply_with_check_running_(160000);
+  CHECK(apply_unit());
+  f.upd_pref.good=false; t+=1000; CHECK(!apply_tick_restarts_());
+  CHECK(!f.upd.planned && !upd_disk_planned_() && apply_reboot_at_()==0);
+  apply_cleanup_();
+}
+// The plan not saved and the old record not saved back either: the plan may be in flash (the failed sync wrote it
+// while another queued record failed) or still queued (the restore was not taken). The restore is tried again from
+// the tick until saved and synced: the flash ends with the old record, at once (a power loss then) and after a later
+// sync of the queue.
+static void apply_restore_fails_(int how){
+  apply_with_check_running_(160000); f.upd_pref.queue=true;
+  CHECK(apply_unit());
+  if(how==0){f.upd_pref.syncs="wf";} else {f.upd_pref.saves="od"; f.upd_pref.syncs="f";}
+  t+=1000; CHECK(!apply_tick_restarts_() && !f.upd.planned);
+}
+TEST(apply_failed_restore_retried_until_saved){
+  for(int how=0;how<2;how++){
+    apply_restore_fails_(how);
+    f.upd_pref.good=false; t+=10000; CHECK(!apply_tick_restarts_());  // the first retry fails as well
+    f.upd_pref.good=true; t+=10000; CHECK(!apply_tick_restarts_());  // the next one is saved and synced
+    CHECK(!upd_disk_planned_() && !f.upd_pref.have);
+    f.upd_pref.flush();
+    CHECK(!upd_disk_planned_() && f.upd_pref.disk.size()==sizeof(UpdRecord));
+    apply_cleanup_();
+  }
+}
+// While the restore is pending apply_unit is refused (no new plan); once it is saved an apply restarts again.
+TEST(apply_refused_while_restore_pending){
+  apply_restore_fails_(1);
+  CHECK(!apply_unit() && apply_reboot_at_()==0);
+  CHECK(std::string(prov_err_()).find("update check record")!=std::string::npos);
+  t+=10000; CHECK(!apply_tick_restarts_());
+  CHECK(apply_unit() && apply_reboot_at_()!=0);
+  t+=1000; CHECK(apply_tick_restarts_() && upd_disk_planned_());
+  apply_cleanup_();
+}
+// Every software restart (a restart by hand, an upload, apply_unit) runs on_shutdown, shutdown() of plug_ext.h, whose
+// final sync writes every queued record: with the restore pending it is tried there first, so that sync writes the old
+// record, not a plan still queued, also when the restore's own sync fails.
+TEST(apply_pending_restore_tried_at_shutdown){
+  for(int how=0;how<2;how++){
+    apply_restore_fails_(how);
+    f.upd_pref.good=false; shutdown();
+    CHECK(!upd_disk_planned_() && !f.upd_pref.have && f.upd_pref.disk.size()==sizeof(UpdRecord));
+    apply_cleanup_();
+  }
+}
+// The boot after a planned restart clears the plan in RAM. When that save fails the plan stays in flash, so the save
+// is tried again (the retry of glue/maint.h) until saved and synced: a crash boot after it is a restart during the
+// check (FAILED), not a planned one.
+TEST(upd_boot_failed_save_retried_until_saved){
+  apply_with_check_running_(160000);
+  CHECK(apply_unit()); t=170000; CHECK(apply_tick_restarts_() && upd_disk_planned_());
+  apply_cleanup_();
+  f.upd_pref.queue=true; f.upd_pref.saves="d"; upd_boot_lines_();
+  CHECK(f.upd_now==Upd::RUNNING && !f.upd.planned && upd_disk_planned_());
+  f.upd_pref.good=false; t+=10000; CHECK(!apply_tick_restarts_());  // the first retry fails as well
+  f.upd_pref.good=true; t+=10000; CHECK(!apply_tick_restarts_());  // the next one is saved and synced
+  upd_boot_lines_();  // a crash
+  CHECK(f.upd_now==Upd::FAILED && std::string(f.upd_why)=="restart during the check");
+  apply_cleanup_();
+}
+// repair_credentials takes the guards of apply_unit (unit key, maintenance, no failed staging) before it touches the
+// store, answers "nothing to repair" when the reader has no note, and never restarts.
+TEST(repair_credentials_guarded_no_restart){
+  apply_with_check_running_(160000); unit_stub.pending=false; repairs=0; repair_none=false;
+  key_set=false; CHECK(!repair_credentials() && std::string(prov_err_())=="no unit key");
+  key_set=true; unit_stub.stage_bad=true;
+  CHECK(!repair_credentials() && std::string(prov_err_())=="incomplete staging, restart before provisioning");
+  unit_stub.stage_bad=false; CHECK(close_now());
+  CHECK(!repair_credentials() && std::string(prov_err_())=="the relay is on" && repairs==0);
+  CHECK(f.ctrl.request(false,Source::USER,t,ctx(),f.io).accepted);
+  repair_none=true; CHECK(!repair_credentials() && std::string(prov_err_())=="nothing to repair" && repairs==1);
+  repair_none=false; CHECK(repair_credentials() && repairs==2 && apply_reboot_at_()==0);
+  t+=2000; CHECK(!apply_tick_restarts_());
+  apply_cleanup_();
+}
 // The pad is held only by a committed upload with the relay on, never by a failed one or with the relay off.
 TEST(hold_only_committed_upload_relay_on){
   pair_at(14000); CHECK(close_now()); g0=Gpio0{}; g0.pad=g0.reg=1;
@@ -741,6 +1069,21 @@ TEST(unit_identity){
 // A voluntary restart (SSH "restart", the Restart button and its 3-6 s button press) is refused on a storage fault:
 // the trip or scheduled end still in RAM only would be lost. Once the retry saved it, a restart with the relay on
 // goes ahead (the software restart brings the relay back).
+// The seed of a run kept on through the upload restart: the boot lines of plug_ext.h after pin_boot.
+void kept_seed(){auto &p=P(); (void) p;
+''' + kept_seed + r'''}
+// The relay the boot wanted (boot report): after a crash the saved wanted or a pending power cycle return, not the
+// policy `on`; otherwise `on`. The boot line of plug_ext.h.
+void boot_wanted(bool on){auto &p=P();
+''' + boot_wanted + r'''}
+TEST(boot_on_wanted_after_crash){
+  f=Fixture{}; f.boot_kind=BootKind::CRASH; f.ctrl.rec.wanted=0; f.ctrl.rec.reserved|=RF_RETURN_PENDING;
+  boot_wanted(false); CHECK(f.boot_on_wanted);
+  f=Fixture{}; f.boot_kind=BootKind::CRASH; f.ctrl.rec.wanted=0;
+  boot_wanted(true); CHECK(!f.boot_on_wanted);
+  f=Fixture{}; f.boot_kind=BootKind::SOFTWARE; f.ctrl.rec.wanted=0;
+  boot_wanted(true); CHECK(f.boot_on_wanted);
+}
 TEST(restart_storage_fault){
   pair_at(14000); CHECK(close_now()); f.ctrl.dirty=true;
   int reboots=0; const char *why=nullptr;
@@ -759,6 +1102,14 @@ TEST(receipt_glue){
   CHECK(f.receipt.have && !f.receipt.running && f.receipt.last.end==Source::USER &&
         f.receipt.last.decision==f.ctrl.last.seq && f.receipt.last.pulses==20 && f.receipt.last.elapsed_s==60);
 }
+// Each relay edge re-seeds the load step log as a relay edge (no step from the level before the edge, the first
+// trusted frame after it is no plateau); a decision without an edge does not.
+TEST(relay_edge_reseeds_load_steps){
+  pair_at(14000); int n=step_reseeds, e=step_edges;
+  CHECK(request(true,Source::USER).accepted && f.ctrl.cmd && step_reseeds==n+1);
+  request(true,Source::USER); CHECK(f.ctrl.cmd && step_reseeds==n+1);
+  t+=1000; CHECK(request(false,Source::USER).accepted && !f.ctrl.cmd && step_reseeds==n+2 && step_edges==e+2);
+}
 TEST(empty_apply){
   f=Fixture{}; bool reboot=false;
   try{apply_unit();}catch(int){reboot=true;}
@@ -769,6 +1120,40 @@ TEST(remote_lost_off){
   request(false,Source::USER); request(true,Source::USER); loop_owner=true;
   int r=f.remote.exchange(0); if(r) request(r==2,Source::USER);
   CHECK(!f.ctrl.cmd);
+}
+// After a boot that kept the relay on (upload restart), the first OFF is an edge for after_(): it cancels a start
+// that another task handed over before it, sets the manual stop and closes the partial run.
+TEST(kept_boot_first_off_cancels_queued_start){
+  pair_at(14000); after_(); CHECK(!f.ctrl.cmd);
+  f.ctrl.boot(BootKind::SOFTWARE,true,t,ctx(),f.io,true); kept_seed();
+  CHECK(f.ctrl.cmd && f.ctrl.kept_pending && f.receipt.running);
+  loop_owner=false; CHECK(request(true,Source::USER).accepted); loop_owner=true;
+  t+=1000; CHECK(request(false,Source::USER).accepted);
+  CHECK(!f.ctrl.cmd && f.remote.v==0 && f.ctrl.manual_stop());
+  CHECK(f.receipt.have && !f.receipt.running && f.receipt.last.partial && f.receipt.last.end==Source::USER);
+  int r=f.remote.exchange(0); if(r) request(r==2,Source::USER);
+  CHECK(!f.ctrl.cmd && f.ctrl.manual_stop());
+}
+// A run kept on through the upload restart started before the boot: the run minimum learns neither its end nor its
+// first 6 h segment (frames every 2 s at 40 W, as on_power feeds them); a later full segment is learned. The grace of
+// the alerts counts from the boot.
+void kept_frames(uint64_t to){for(; t<=to; t+=2000){f.run_min.frame(f.ctrl.cmd,f.on_since,40,t);
+  if(f.run_min.segment(t,expected_load_threshold.state,f.learn)) f.learn_pref.save(&f.learn);}}
+TEST(kept_run_is_not_learned){
+  pair_at(14000); f.ctrl.boot(BootKind::SOFTWARE,true,t,ctx(),f.io,true); kept_seed();
+  CHECK(f.ctrl.cmd);
+  kept_frames(14000+10*60000);
+  t+=1000; CHECK(request(false,Source::USER).accepted && !f.ctrl.cmd && f.learn.n==0);
+  CHECK(f.on_since==14000);
+  pair_at(14000); f.ctrl.boot(BootKind::SOFTWARE,true,t,ctx(),f.io,true); kept_seed();
+  kept_frames(14000+60000+LEARN_SEGMENT_MS+2000); CHECK(f.learn.n==0);
+  kept_frames(14000+60000+2*LEARN_SEGMENT_MS+2000); CHECK(f.learn.n==1);
+}
+// A run switched on after the boot is learned at its end.
+TEST(normal_run_is_learned){
+  pair_at(14000); CHECK(request(true,Source::USER).accepted && f.ctrl.cmd && f.on_since==14000);
+  kept_frames(14000+10*60000);
+  t+=1000; CHECK(request(false,Source::USER).accepted && f.learn.n==1 && f.learn.w[0]==40);
 }
 TEST(import_two_bad_edits){
   f=Fixture{}; number::Number a{3}, b{20}, c{207}, d{253};
@@ -822,6 +1207,473 @@ TEST(SSH_refused_user_name_logged_printable){
   CHECK(logged.find("'admin'")!=std::string::npos);
 }
 }
+// The SSH host key made on the plug: written only with room for it above the NVS reserve, the same room as a
+// provisioned value (plogic::NVS_FREE_RESERVE plus plogic::nvs_str_entries of the key with its terminator); too
+// little room or no count keeps SSH off with the reason logged, nothing written. The key double is 416 characters,
+// 13 entries of 32 bytes: its terminator takes one entry more, so a room check without the terminator lets it in.
+namespace sshhostkey {
+std::string logged;
+template<class... A> void log_(const char*, const char* fmt, A... a){
+  char b[512]; snprintf(b,sizeof b,fmt,a...); logged+=b; logged+="\n";
+}
+bool has(const std::string &s,const char *x){return s.find(x)!=std::string::npos;}
+#undef ESP_LOGE
+#undef ESP_LOGI
+#define ESP_LOGE(...) log_(__VA_ARGS__)
+#define ESP_LOGI(...) log_(__VA_ARGS__)
+static const char *const TAG = "ssh_console";
+using nvs_handle_t = int;
+using esp_err_t = int;
+constexpr int ESP_ERR_NVS_NOT_FOUND = 0x1102, NVS_READWRITE = 1, SSH_OK = 0, SSH_KEYTYPE_ED25519 = 3;
+using ssh_key = int*;
+const size_t KEY_LEN = 416;
+int key_obj=0, sets=0, commits=0, stats_rc=ESP_OK; size_t stats_avail=1000;
+int ssh_pki_generate_key(int, void*, ssh_key *k){*k=&key_obj; return SSH_OK;}
+int ssh_pki_export_privkey_base64(ssh_key, void*, void*, void*, char **b){
+  *b=static_cast<char*>(malloc(KEY_LEN+1)); memset(*b,'k',KEY_LEN); (*b)[KEY_LEN]='\0'; return SSH_OK;
+}
+void ssh_string_free_char(char *b){free(b);}
+void ssh_key_free(ssh_key){}
+int nvs_open(const char*, int, nvs_handle_t *h){*h=1; return ESP_OK;}
+void nvs_close(nvs_handle_t){}
+int nvs_get_str(nvs_handle_t, const char*, char*, size_t*){return ESP_ERR_NVS_NOT_FOUND;}
+int nvs_set_str(nvs_handle_t, const char*, const char *){sets++; return ESP_OK;}
+int nvs_commit(nvs_handle_t){commits++; return ESP_OK;}
+struct nvs_stats_t {size_t used_entries, free_entries, available_entries, total_entries, namespace_count;};
+int nvs_get_stats(const char*, nvs_stats_t *st){*st=nvs_stats_t{100,stats_avail+126,stats_avail,1386,3}; return stats_rc;}
+struct SSHConsole {
+  std::string host_key_;
+  bool load_or_make_host_key_();
+};
+''' + extract_ssh("bool SSHConsole::load_or_make_host_key_(") + r'''
+#undef ESP_LOGE
+#undef ESP_LOGI
+#define ESP_LOGE(...) ((void)0)
+#define ESP_LOGI(...) log_sink_(__VA_ARGS__)
+TEST(SSH_host_key_written_only_with_nvs_room){
+  const size_t need=NVS_FREE_RESERVE+nvs_str_entries(KEY_LEN+1);
+  struct Case {int rc; size_t avail; bool ok; const char *why;};
+  const Case cases[]={{ESP_OK,need-1,false,"not enough NVS room"},{-1,1000,false,"NVS room not known"},
+                      {ESP_OK,need,true,"generated and saved"}};
+  for(const Case &k:cases){
+    SSHConsole c; logged.clear(); sets=commits=0; stats_rc=k.rc; stats_avail=k.avail;
+    bool ok=c.load_or_make_host_key_();
+    if(k.ok) CHECK(ok && sets==1 && commits==1 && c.host_key_==std::string(KEY_LEN,'k') && has(logged,k.why));
+    else CHECK(!ok && sets==0 && commits==0 && c.host_key_.empty() && has(logged,k.why) &&
+               has(logged,"SSH stays off"));
+  }
+  stats_rc=ESP_OK; stats_avail=1000;
+}
+}
+// The SSH restart, relay and led commands: the real loop(), the request handshake (claim_, answered_, await_) and the
+// commands with the command state of ssh_console.h, a fake clock and a fake task delay that can run a step of the
+// main loop. The console answers from the loop's answer to its own request only, and "withdrawn" means the request
+// can no longer be done.
+namespace sshrestart {
+std::atomic<uint32_t> now{0};
+std::atomic<int> delays{0};
+std::function<void()> on_delay, on_millis, on_guard, on_perform;
+uint32_t millis(){
+  uint32_t t=now.load();
+  if(on_millis && t>2000){auto step=on_millis; on_millis=nullptr; step();}
+  return t;
+}
+constexpr uint32_t pdMS_TO_TICKS(uint32_t ms){return ms;}
+void vTaskDelay(uint32_t ticks){
+  now+=ticks; delays++;
+  if(on_delay) on_delay();
+  std::this_thread::yield();
+}
+struct ssh_server_callbacks_struct{};
+struct ssh_channel_callbacks_struct{};
+using ssh_channel=void*;
+struct Light {
+  bool on=false;
+  struct Values {Light *l; bool is_on() const {return l->on;}} remote_values{this};
+  struct Call {Light *l; bool v=false; Call &set_state(bool s){v=s; return *this;}
+    void perform(){if(on_perform) on_perform(); l->on=v;}};
+  Call make_call(){return Call{this};}
+};
+struct Relay {bool state=false;};
+struct SSHConsole {
+  using RestartRequest = const char *(*)(bool now);
+  void loop();
+  static int cmd_restart(void *context, int argc, char **argv);
+  static int cmd_relay(void *context, int argc, char **argv);
+  static int cmd_led(void *context, int argc, char **argv);
+  std::function<bool(int, uint32_t)> relay_request_;
+  Relay relay_obj_;
+  Relay *relay_=&relay_obj_;
+  Light led_obj_;
+  Light *led_=&led_obj_;
+  uint32_t status_ms_{0};
+  std::string out;
+  void write_(const char *text){out+=text;}
+  void printf_(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+''' + ssh_state + r'''};
+void SSHConsole::printf_(const char *fmt, ...){
+  char b[256]; va_list ap; va_start(ap,fmt); vsnprintf(b,sizeof b,fmt,ap); va_end(ap); out+=b;
+}
+void SSHConsole::snapshot_(){
+  status_ms_=millis(); relay_on_.store(relay_->state); led_on_.store(led_->remote_values.is_on());
+}
+''' + extract_ssh("void SSHConsole::loop()") + extract_ssh("bool SSHConsole::claim_(") + \
+      extract_ssh("void SSHConsole::answered_(") + extract_ssh("SSHConsole::Wait SSHConsole::await_(") + \
+      extract_ssh("int SSHConsole::cmd_restart(") + extract_ssh("int SSHConsole::cmd_relay(") + \
+      extract_ssh("int SSHConsole::cmd_led(") + r'''
+int asks=0, restarts=0;
+const char *answer=nullptr;
+const char *guard(bool now_restart){
+  if(now_restart){restarts++; return answer;}
+  asks++; if(on_guard) on_guard(); return answer;
+}
+void reset(){now=0; delays=0; on_delay=on_millis=on_guard=on_perform=nullptr; asks=restarts=0; answer=nullptr;}
+int run(SSHConsole &c){return SSHConsole::cmd_restart(&c,1,nullptr);}
+int cmd(SSHConsole &c,int (*f)(void *,int,char **),const char *verb,const char *arg){
+  char a0[16], a1[16]; snprintf(a0,sizeof a0,"%s",verb); snprintf(a1,sizeof a1,"%s",arg);
+  char *argv[]={a0,a1}; return f(&c,2,argv);
+}
+int relay(SSHConsole &c,const char *arg){return cmd(c,&SSHConsole::cmd_relay,"relay",arg);}
+int led(SSHConsole &c,const char *arg){return cmd(c,&SSHConsole::cmd_led,"led",arg);}
+bool has(const std::string &s,const char *x){return s.find(x)!=std::string::npos;}
+// The relay controller double: records the actions and the ages of the requests, runs on_relay once (inside the
+// request, as the loop's step), then refuses while `refuse` is set, else switches.
+std::vector<int> actions;
+std::vector<uint32_t> ages;
+bool refuse=false;
+std::function<void()> on_relay;
+std::function<bool(int, uint32_t)> controller(SSHConsole &c){
+  return [&c](int action, uint32_t age){
+    actions.push_back(action); ages.push_back(age);
+    if(on_relay){auto step=on_relay; on_relay=nullptr; step();}
+    if(refuse) return false;
+    c.relay_->state = action == 2 ? !c.relay_->state : action == 1;
+    return true;
+  };
+}
+void reset_relay(){reset(); actions.clear(); ages.clear(); refuse=false; on_relay=nullptr;}
+// A start typed at 100 ms and taken by the loop at 600 ms reaches the controller with its age, 500 ms (the controller
+// refuses a start older than the last OFF by it).
+TEST(SSH_relay_start_reaches_the_controller_with_its_age){
+  reset_relay(); SSHConsole c; c.relay_request_=controller(c);
+  now=100;
+  on_delay=[&]{if(now==600) c.loop();};
+  relay(c,"on");
+  CHECK(has(c.out,"relay: on\r\n") && actions==std::vector<int>{1} && ages==std::vector<uint32_t>{500});
+  reset_relay();
+}
+// The relay and the LED change again after the loop answered and before the console reads the answer: the printed
+// state is the answer's, not the state at the time of reading.
+TEST(SSH_relay_and_led_print_the_answered_state){
+  reset_relay(); SSHConsole c; c.relay_request_=controller(c);
+  on_delay=[&]{
+    c.loop();
+    c.relay_obj_.state=!c.relay_obj_.state; c.led_obj_.on=!c.led_obj_.on; c.snapshot_();
+  };
+  relay(c,"on");
+  CHECK(has(c.out,"relay: on\r\n") && !c.relay_obj_.state);
+  c.out.clear();
+  on_delay=[&]{
+    c.loop();
+    c.relay_obj_.state=!c.relay_obj_.state; c.led_obj_.on=!c.led_obj_.on; c.snapshot_();
+  };
+  led(c,"on");
+  CHECK(has(c.out,"led: on\r\n") && !c.led_obj_.on);
+  reset_relay();
+}
+// A start whose post finds the request no longer free (taken between the check and the post) is busy: the console
+// never waits for another request's answer. The delay double ends a wait after 200 turns.
+TEST(SSH_relay_start_whose_post_fails_is_busy){
+  reset_relay(); SSHConsole c; c.relay_request_=controller(c);
+  now=5000;
+  on_millis=[&]{c.relay_start_.phase.store(SSHConsole::Phase::PHASE_LEFT);};
+  on_delay=[&]{if(delays>200) c.relay_start_.phase.store(SSHConsole::Phase::PHASE_ANSWERED);};
+  relay(c,"on");
+  CHECK(has(c.out,"relay busy") && delays==0 && actions.empty());
+  reset_relay();
+}
+// An LED command left with the loop by a call that timed out, then a relay start the controller refuses: the loop
+// takes the LED command just before the start is posted. The start's answer is the loop's answer to that start
+// ("(refused)"), not the state and verdict before it was handled.
+TEST(SSH_relay_answer_is_its_own_after_a_left_led_command){
+  reset_relay(); SSHConsole c; c.relay_request_=controller(c); refuse=true;
+  led(c,"on");
+  CHECK(has(c.out,"led: request waiting for the main loop") && !c.led_obj_.on);
+  c.out.clear();
+  on_millis=[&]{c.loop();};
+  on_delay=[&]{c.loop();};
+  relay(c,"on");
+  CHECK(has(c.out,"relay: off (refused)") && actions==std::vector<int>{1} && c.led_obj_.on);
+  reset_relay();
+}
+// A relay start and an LED command handled in one loop: each command prints its own answer.
+TEST(SSH_relay_and_led_in_one_loop_answer_each_their_own){
+  reset_relay(); SSHConsole c; c.relay_request_=controller(c);
+  led(c,"on");
+  c.out.clear();
+  on_delay=[&]{c.loop();};
+  relay(c,"on");
+  CHECK(has(c.out,"relay: on\r\n") && actions==std::vector<int>{1} && c.led_obj_.on);
+  c.out.clear(); led(c,"off");
+  CHECK(has(c.out,"led: off\r\n") && !c.led_obj_.on);
+  reset_relay();
+}
+// An OFF left waiting by a call that timed out refuses a start, also while the loop is switching it off (taken, not
+// answered yet); the start never runs after the OFF.
+TEST(SSH_relay_start_refused_while_an_off_is_with_the_loop){
+  reset_relay(); SSHConsole c; c.relay_request_=controller(c); c.relay_obj_.state=true;
+  relay(c,"off");
+  CHECK(has(c.out,"relay: request waiting for the main loop"));
+  c.out.clear(); relay(c,"on");
+  CHECK(has(c.out,"refused: an OFF is still waiting") && actions.empty());
+  std::string during;
+  on_relay=[&]{c.out.clear(); relay(c,"on"); during=c.out;};
+  c.loop();
+  CHECK(has(during,"refused: an OFF is still waiting") && actions==std::vector<int>{0} && !c.relay_obj_.state);
+  c.loop(); now+=1000; c.loop();
+  CHECK(actions==std::vector<int>{0} && !c.relay_obj_.state);
+  reset_relay();
+}
+// A start the loop did not take in 2 s is withdrawn and never runs later. A left OFF or LED command is done by the
+// next loop; until then the same command again is busy.
+TEST(SSH_relay_start_not_taken_is_withdrawn_left_commands_are_done){
+  reset_relay(); SSHConsole c; c.relay_request_=controller(c);
+  relay(c,"on");
+  CHECK(has(c.out,"start withdrawn"));
+  c.loop(); now+=1000; c.loop();
+  CHECK(actions.empty() && !c.relay_obj_.state);
+  c.out.clear(); c.relay_obj_.state=true;
+  relay(c,"off"); led(c,"on");
+  CHECK(has(c.out,"relay: request waiting") && has(c.out,"led: request waiting"));
+  c.out.clear(); relay(c,"off"); led(c,"off");
+  CHECK(has(c.out,"relay busy") && has(c.out,"led busy"));
+  c.loop();
+  CHECK(actions==std::vector<int>{0} && !c.relay_obj_.state && c.led_obj_.on);
+  c.out.clear(); on_delay=[&]{c.loop();}; led(c,"toggle");
+  CHECK(has(c.out,"led: off\r\n") && !c.led_obj_.on);
+  reset_relay();
+}
+// The console times out while the loop is still switching a start: the outcome is not known (the start may still
+// happen), never "withdrawn"; another start meanwhile is busy; once the loop has answered the next start is taken.
+// Hand-over by flags as in the restart case above; the wall-clock deadline only ends a broken run.
+TEST(SSH_relay_start_claimed_at_the_timeout_is_outcome_unknown){
+  reset_relay(); SSHConsole c; c.relay_request_=controller(c);
+  std::atomic<bool> posted{false}, claimed{false}, first_done{false}, hold{true};
+  std::string first, second, third;
+  auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  auto wait_for=[&](std::atomic<bool> &flag){
+    while(!flag && std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
+  };
+  on_delay=[&]{if(hold.exchange(false)){posted=true; wait_for(claimed); now+=2100;}};
+  on_relay=[&]{
+    claimed=true; wait_for(first_done);
+    first=c.out; c.out.clear();
+    relay(c,"on"); second=c.out; c.out.clear();
+  };
+  std::thread console([&]{relay(c,"on"); first_done=true;});
+  wait_for(posted);
+  c.loop();
+  console.join();
+  on_delay=[&]{c.loop();};
+  relay(c,"toggle"); third=c.out;
+  CHECK(first_done && has(first,"unknown") && !has(first,"withdrawn"));
+  CHECK(has(second,"busy"));
+  CHECK(has(third,"relay: off\r\n") && actions==std::vector<int>{1,2});
+  reset_relay();
+}
+// An earlier command of the session that timed out is done by the loop in the same step: its answer is no answer to
+// the restart.
+TEST(SSH_restart_waits_for_the_loop_answer_not_another_command){
+  reset(); SSHConsole c; c.restart_request_=&guard; answer="storage fault";
+  led(c,"on"); c.out.clear(); delays=0;
+  on_delay=[&]{if(delays==1) c.loop();};
+  run(c);
+  CHECK(has(c.out,"restart refused: storage fault") && !has(c.out,"restarting") && asks==1 && c.led_obj_.on);
+  reset();
+}
+// Never taken in 2 s: withdrawn, and the loop does not restart later.
+TEST(SSH_restart_not_taken_is_withdrawn){
+  reset(); SSHConsole c; c.restart_request_=&guard;
+  run(c);
+  CHECK(has(c.out,"withdrawn"));
+  c.loop(); now+=1000; c.loop();
+  CHECK(asks==0 && restarts==0);
+  reset();
+}
+// The loop takes the restart in the moment of the timeout: the restart goes ahead, so the answer is not "withdrawn".
+TEST(SSH_restart_taken_at_the_timeout_is_not_withdrawn){
+  reset(); SSHConsole c; c.restart_request_=&guard;
+  on_millis=[&]{c.loop();};
+  run(c);
+  now+=1000; c.loop();
+  CHECK(asks==1 && restarts==1 && !has(c.out,"withdrawn"));
+  reset();
+}
+// The console times out while the loop is still checking the restart: the outcome is not known (it may still
+// restart), never "withdrawn"; another restart meanwhile is busy; the loop never waits for the console, and once it
+// has answered the next restart is not busy ("already scheduled" while the restart is due). The two threads hand
+// over by flags, so no outcome depends on scheduling: the console's delay holds until the loop has claimed the
+// request and then jumps the clock to the timeout; the guard holds the loop in the claim until the console is done.
+// The wall-clock deadline only ends a broken run.
+TEST(SSH_restart_claimed_by_the_loop_at_the_timeout_is_not_withdrawn){
+  reset(); SSHConsole c; c.restart_request_=&guard;
+  std::atomic<bool> claimed{false}, first_done{false}, hold{true};
+  std::string first, second, third;
+  auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  auto wait_for=[&](std::atomic<bool> &flag){
+    while(!flag && std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
+  };
+  on_delay=[&]{if(hold.exchange(false)){wait_for(claimed); now+=2100;}};
+  on_guard=[&]{
+    claimed=true; wait_for(first_done);
+    first=c.out; c.out.clear();
+    run(c); second=c.out; c.out.clear();
+  };
+  std::thread console([&]{run(c); first_done=true;});
+  while(c.restart_phase_.load()!=SSHConsole::Phase::PHASE_POSTED && !first_done &&
+        std::chrono::steady_clock::now()<deadline) std::this_thread::yield();
+  c.loop();
+  console.join();
+  c.loop();
+  on_delay=[&]{c.loop();};
+  run(c); third=c.out;
+  on_delay=nullptr; now+=1000; c.loop();
+  CHECK(first_done && asks==1 && restarts==1 && !has(first,"withdrawn") && has(first,"unknown"));
+  CHECK(has(second,"busy"));
+  CHECK(!has(third,"busy") && has(third,"already scheduled"));
+  reset();
+}
+// A restart while one is already scheduled is not checked or scheduled again.
+TEST(SSH_restart_already_scheduled_is_not_scheduled_twice){
+  reset(); SSHConsole c; c.restart_request_=&guard;
+  on_delay=[&]{c.loop();};
+  run(c);
+  CHECK(has(c.out,"restarting") && asks==1);
+  c.out.clear(); run(c);
+  CHECK(has(c.out,"already scheduled") && asks==1);
+  on_delay=nullptr; now+=1000; c.loop();
+  CHECK(restarts==1);
+  reset();
+}
+}
+// The task list: diag_tick_() of plug_ext.h and the SSH tasks command against a fake scheduler. The fake
+// uxTaskGetSystemState suspends and resumes the scheduler itself, as FreeRTOS does; the names it returns point into
+// the task records, and whenever the scheduler runs again (depth back to 0) the task is deleted and its record reused
+// ("gone"). A name read after that is the wrong name.
+namespace tasklist {
+typedef unsigned UBaseType_t;
+typedef int BaseType_t;
+constexpr int configMAX_TASK_NAME_LEN=16;
+enum eTaskState {eRunning, eReady, eBlocked, eSuspended, eDeleted, eInvalid};
+struct TaskStatus_t {
+  void *xHandle; const char *pcTaskName; UBaseType_t xTaskNumber; eTaskState eCurrentState;
+  UBaseType_t uxCurrentPriority, uxBasePriority; uint32_t ulRunTimeCounter; void *pxStackBase;
+  uint32_t usStackHighWaterMark;
+};
+int depth=0;
+UBaseType_t tasks=2;
+char record[24][configMAX_TASK_NAME_LEN];
+void reuse_records(){for(auto &r:record) snprintf(r,sizeof r,"gone");}
+// grow_to, when set: other tasks create tasks until the scheduler is next suspended (they take effect then).
+UBaseType_t grow_to=0;
+void vTaskSuspendAll(){
+  if(depth==0 && grow_to){tasks=grow_to; grow_to=0;}
+  depth++;
+}
+BaseType_t xTaskResumeAll(){if(--depth==0) reuse_records(); return 0;}
+UBaseType_t uxTaskGetNumberOfTasks(){return tasks;}
+UBaseType_t uxTaskGetSystemState(TaskStatus_t *st, UBaseType_t size, uint32_t *){
+  vTaskSuspendAll();
+  UBaseType_t n=tasks<=size?tasks:0;
+  for(UBaseType_t k=0;k<n;k++){
+    st[k]=TaskStatus_t{};
+    st[k].pcTaskName=record[k]; st[k].eCurrentState=eBlocked; st[k].uxCurrentPriority=5;
+    st[k].usStackHighWaterMark=k==0?84:900;
+  }
+  xTaskResumeAll();
+  return n;
+}
+struct Diag {uint32_t loop_max_ms{0}; uint32_t stack_min[5]{UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
+  uint32_t task_list_failures{0};};
+struct Plug {Diag diag;} plug;
+Plug &P(){return plug;}
+struct {float state;} loop_time{12};
+struct SSHConsole {
+  std::string out;
+  int bad_writes=0;
+  void write_(const char *text){bad_writes+=depth!=0; out+=text;}
+  void printf_(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+  static int cmd_tasks(void *context, int argc, char **argv);
+};
+void SSHConsole::printf_(const char *fmt, ...){
+  bad_writes+=depth!=0;
+  char b[256]; va_list ap; va_start(ap,fmt); vsnprintf(b,sizeof b,fmt,ap); va_end(ap); out+=b;
+}
+''' + extract("inline void diag_tick_()", pext) + extract_ssh("int SSHConsole::cmd_tasks(") + r'''
+void reset(){
+  depth=0; tasks=2; grow_to=0; plug=Plug{};
+  snprintf(record[0],sizeof record[0],"ssh_console"); snprintf(record[1],sizeof record[1],"httpd");
+  for(int k=2;k<24;k++) snprintf(record[k],sizeof record[k],"t%d",k);
+  alloc_watch::refuse_in=-1; alloc_watch::live=0; alloc_watch::bad_depth=0; alloc_watch::depth=&depth;
+}
+void done(){alloc_watch::depth=nullptr;}
+bool has(const std::string &s,const char *x){return s.find(x)!=std::string::npos;}
+// The watermark of the SSH task is recorded although the task is deleted as soon as the scheduler runs again.
+TEST(diag_task_names_compared_before_the_scheduler_runs){
+  reset(); diag_tick_();
+  CHECK(plug.diag.stack_min[1]==84 && plug.diag.stack_min[2]==900 && plug.diag.task_list_failures==0);
+  CHECK(depth==0 && alloc_watch::live==0 && alloc_watch::bad_depth==0);
+  done();
+}
+// Tasks created between a count and the snapshot make the table too small: counted while the scheduler is suspended,
+// so the snapshot that does not fit is a failure, not an empty list.
+TEST(diag_task_list_counts_the_tasks_in_the_suspended_section){
+  reset(); grow_to=25; diag_tick_();
+  CHECK(plug.diag.task_list_failures==1 && plug.diag.stack_min[1]==UINT32_MAX && depth==0);
+  CHECK(alloc_watch::live==0 && alloc_watch::bad_depth==0);
+  done();
+}
+// Exactly as many tasks as the table holds fit: listed, no failure.
+TEST(diag_task_list_of_exactly_24_tasks_fits){
+  reset(); tasks=24; diag_tick_();
+  CHECK(plug.diag.task_list_failures==0 && plug.diag.stack_min[1]==84 && plug.diag.stack_min[2]==900 && depth==0);
+  CHECK(alloc_watch::live==0 && alloc_watch::bad_depth==0);
+  done();
+}
+TEST(diag_task_list_without_memory_counts_a_failure){
+  reset(); alloc_watch::refuse_in=0; diag_tick_();
+  CHECK(plug.diag.task_list_failures==1 && plug.diag.stack_min[1]==UINT32_MAX && depth==0 && alloc_watch::live==0);
+  done();
+}
+// The tasks command prints the names as they were in the snapshot, and writes only while the scheduler runs.
+TEST(ssh_tasks_prints_names_copied_before_the_scheduler_runs){
+  reset(); SSHConsole c;
+  CHECK(SSHConsole::cmd_tasks(&c,1,nullptr)==0);
+  CHECK(has(c.out,"ssh_console") && has(c.out,"httpd") && has(c.out,"   84") && !has(c.out,"gone"));
+  CHECK(c.bad_writes==0 && depth==0 && alloc_watch::live==0 && alloc_watch::bad_depth==0);
+  done();
+}
+TEST(ssh_tasks_without_memory_is_busy_and_keeps_nothing){
+  for(int k=0;k<2;k++){
+    reset(); SSHConsole c; alloc_watch::refuse_in=k;
+    CHECK(SSHConsole::cmd_tasks(&c,1,nullptr)==1);
+    CHECK(has(c.out,"busy: no memory") && c.bad_writes==0 && depth==0 && alloc_watch::live==0);
+  }
+  done();
+}
+TEST(ssh_tasks_of_exactly_24_tasks_are_listed){
+  reset(); SSHConsole c; tasks=24;
+  CHECK(SSHConsole::cmd_tasks(&c,1,nullptr)==0);
+  CHECK(has(c.out,"ssh_console") && has(c.out,"t23") && !has(c.out,"busy") && depth==0 && alloc_watch::live==0);
+  done();
+}
+TEST(ssh_tasks_more_than_the_table_is_busy){
+  reset(); SSHConsole c; tasks=25;
+  SSHConsole::cmd_tasks(&c,1,nullptr);
+  CHECK(has(c.out,"busy: more than 24 tasks") && c.bad_writes==0 && depth==0 && alloc_watch::live==0);
+  done();
+}
+}
 struct Http {int handle=0;};
 struct AsyncResponseStream {
   std::string content_;
@@ -847,13 +1699,157 @@ TEST(sender_space){
   Sender s; s.start("https://example.invalid/message","fixture",""); reply=R"({"id" : 5})";
   s.post_(); CHECK(s.confirmed && config.disable_auto_redirect);
 }
+// An undelivered alert names its cause. The code stays -1 for every failure without an HTTP answer (retry rules
+// unchanged); the raw values follow the cause, and the TLS and errno readers run before the client is freed.
+namespace alert_cause {
+bool has_(const char *s,const char *x){return strstr(s,x)!=nullptr;}
+bool starts_(const char *s,const char *x){return strncmp(s,x,strlen(x))==0;}
+bool read_before_free_(){return httpx.getters==2 && httpx.late_getters==0 && httpx.cleanups==1;}
+TEST(dns){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.err=ESP_ERR_HTTP_CONNECT; httpx.tls=ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME;
+  CHECK(s.post_()==-1 && starts_(s.why,"DNS: host name not resolved (ESP_ERR_HTTP_CONNECT 0x7002, tls 0x8001")
+    && read_before_free_());
+}
+TEST(certificate){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.err=ESP_ERR_HTTP_CONNECT; httpx.tls=ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED; httpx.tls_code=0x2700;
+  httpx.tls_flags=0x8;
+  CHECK(s.post_()==-1 && starts_(s.why,"certificate rejected: flags 0x8 (") && read_before_free_());
+}
+TEST(tls_handshake){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.err=ESP_ERR_HTTP_CONNECT; httpx.tls=ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED; httpx.tls_code=0x7780;
+  CHECK(s.post_()==-1 && starts_(s.why,"TLS handshake failed: mbedTLS -0x7780 (") && read_before_free_());
+}
+TEST(connect_timeout){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.err=ESP_ERR_HTTP_CONNECT; httpx.tls=ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT;
+  CHECK(s.post_()==-1 && starts_(s.why,"connect timeout (") && read_before_free_());
+}
+TEST(refused){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.err=ESP_ERR_HTTP_CONNECT; httpx.tls=ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST; httpx.sock_errno=ECONNREFUSED;
+  CHECK(s.post_()==-1 && starts_(s.why,"connection refused (") && read_before_free_());
+  char other[64]; snprintf(other,sizeof other,"connect failed: errno %d (",EHOSTUNREACH);
+  httpx.tls=ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST; httpx.sock_errno=EHOSTUNREACH;
+  CHECK(s.post_()==-1 && starts_(s.why,other));
+}
+TEST(no_answer){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.err=ESP_ERR_HTTP_EAGAIN;
+  CHECK(s.post_()==-1 && starts_(s.why,"no answer within 10 s (ESP_ERR_HTTP_EAGAIN 0x7007") && read_before_free_());
+  httpx.err=ESP_ERR_HTTP_READ_TIMEOUT;
+  CHECK(s.post_()==-1 && starts_(s.why,"no answer within 10 s (ESP_ERR_HTTP_READ_TIMEOUT 0x700b"));
+}
+TEST(closed_and_other){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.err=ESP_ERR_HTTP_CONNECTION_CLOSED;
+  CHECK(s.post_()==-1 && starts_(s.why,"connection closed (ESP_ERR_HTTP_CONNECTION_CLOSED 0x7008"));
+  httpx.err=ESP_ERR_HTTP_INCOMPLETE_DATA; httpx.sock_errno=104;
+  CHECK(s.post_()==-1 && strcmp(s.why,
+    "ESP_ERR_HTTP_INCOMPLETE_DATA (ESP_ERR_HTTP_INCOMPLETE_DATA 0x700c, tls 0x0 code 0 flags 0x0 errno 104)")==0);
+}
+// The widest raw values still fit: the last field (errno) is not cut.
+TEST(raw_fields_fit){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.err=ESP_ERR_HTTP_INCOMPLETE_DATA; httpx.tls=ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED; httpx.tls_code=INT_MIN;
+  httpx.tls_flags=-1; httpx.sock_errno=INT_MIN;
+  s.post_(); const char *tail=" errno -2147483648)"; size_t n=strlen(s.why), k=strlen(tail);
+  CHECK(starts_(s.why,"certificate rejected: flags 0xffffffff (ESP_ERR_HTTP_INCOMPLETE_DATA 0x700c")
+    && n>=k && strcmp(s.why+n-k,tail)==0);
+}
+TEST(setup_failure){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture","");
+  httpx.init_null=true;
+  CHECK(s.post_()==-1 && strcmp(s.why,"client setup failed")==0 && httpx.performs==0 && httpx.getters==0
+    && httpx.cleanups==0);
+  for(int k=1;k<=3;k++){
+    httpx=HttpX{}; if(k<3) httpx.header_fail=k; else httpx.post_fail=true;
+    CHECK(s.post_()==-1 && strcmp(s.why,"client setup failed")==0 && httpx.performs==0 && httpx.getters==0
+      && httpx.cleanups==1);
+  }
+}
+TEST(http_status){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture",""); reply=R"({"id":7})";
+  httpx.status=503;
+  CHECK(s.post_()==503 && strcmp(s.why,"HTTP 503")==0 && httpx.getters==0);
+  httpx.status=200;
+  CHECK(s.post_()==200 && s.why[0]==0 && s.confirmed);
+}
+TEST(no_stale_cause){
+  HttpReset g; Sender s; s.start("https://example.invalid/message","fixture",""); reply=R"({"id":7})";
+  httpx.err=ESP_ERR_HTTP_CONNECT; httpx.tls=ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME;
+  s.post_(); bool first=s.why[0]!=0;
+  httpx=HttpX{};
+  CHECK(first && s.post_()==200 && s.why[0]==0);
+}
+}
+// The result branch of alert_pump_ (plug_ext.h, up to the idle check) logs the cause; the queue still gets -1.
+namespace pump {
+std::string logged;
+template<class... A> void log_(const char*, const char* fmt, A... a){
+  char b[512]; snprintf(b,sizeof b,fmt,a...); logged+=b; logged+="\n";
+}
+#undef ESP_LOGW
+#define ESP_LOGW(...) log_(__VA_ARGS__)
+struct Queue {int code=0; void result(int c,uint64_t,uint32_t,bool){code=c;}};
+struct Pump {Sender sender; Queue alerts;} pf;
+Pump& P(){return pf;}
+void pump_result_(uint64_t now){
+  auto &p = P();
+''' + pump_result + r'''}
+#undef ESP_LOGW
+#define ESP_LOGW(...) ((void)0)
+TEST(pump_logs_cause){
+  snprintf(pf.sender.why,sizeof pf.sender.why,"%s","DNS: host name not resolved (raw)");
+  pf.sender.code.store(-1); pf.sender.state.store(2); logged.clear();
+  pump_result_(0);
+  CHECK(logged=="alert not delivered: DNS: host name not resolved (raw)\n" && pf.alerts.code==-1
+    && pf.sender.state.load()==0);
+}
+}
 TEST(nvs_conversion){
   f=Fixture{}; f.nvs_known=true; f.nvs_free=300; marked=false;
   convert_v1_(); CHECK(!marked);
 }
 TEST(nvs_reserve){
-  f=Fixture{}; f.nvs_known=true; f.nvs_free=33; blob_calls=0;
+  f=Fixture{}; f.nvs_known=true; f.nvs_free=33; stats_rc=ESP_OK; stats_avail=33; blob_calls=0;
   write_slot_('h',48,{100,1,1,0}); CHECK(blob_calls==0);
+  stats_avail=300;
+}
+// The conversion counts the free entries once, before it (as setup does), and keeps the reserve for every slot on
+// that count, lowered by each slot written: 10 slots, one count; with room for 4 slots above the reserve, 4 are
+// written and the conversion is not marked done.
+TEST(history_conversion_counts_nvs_once){
+  f=Fixture{}; marked=false; stats_rc=ESP_OK; stats_avail=300; blob_calls=0; stats_calls=0; blob_ok=true; load_hours=10;
+  nvs_tick_(); convert_v1_();
+  CHECK(stats_calls==1 && blob_calls==10 && marked && f.nvs_known && f.nvs_free==270);
+  f=Fixture{}; marked=false; stats_avail=32+3*4; blob_calls=0; stats_calls=0;
+  nvs_tick_(); convert_v1_();
+  CHECK(stats_calls==1 && blob_calls==4 && !marked && f.nvs_free==32);
+  blob_ok=false; load_hours=1; stats_avail=300; blob_calls=0;
+}
+// A slot write of the conversion that fails may have used entries the count lowered per slot does not know of: the
+// count is unknown after it, no further slot is written and the conversion is tried again at the next boot.
+TEST(history_conversion_stops_after_a_failed_slot_write){
+  f=Fixture{}; marked=false; stats_rc=ESP_OK; stats_avail=300; blob_calls=0; stats_calls=0; blob_ok=true; load_hours=10;
+  blob_fail_at=3;
+  nvs_tick_(); convert_v1_();
+  CHECK(stats_calls==1 && blob_calls==3 && !marked && !f.nvs_known);
+  blob_ok=false; blob_fail_at=0; load_hours=1; stats_avail=300; blob_calls=0;
+}
+// A slot write counts the free entries itself: a cached count with room does not cover what other writers used since.
+TEST(slot_write_uses_a_fresh_nvs_count){
+  f=Fixture{}; f.nvs_known=true; f.nvs_free=300; stats_rc=ESP_OK; stats_avail=33; blob_calls=0;
+  write_slot_('h',48,{100,1,1,0}); CHECK(blob_calls==0 && f.nvs_known && f.nvs_free==33);
+  stats_avail=300;
+}
+// A failed count makes the free entries unknown: no slot is written on the previous count.
+TEST(slot_write_refused_after_a_failed_nvs_count){
+  f=Fixture{}; f.nvs_known=true; f.nvs_free=300; stats_rc=-1; stats_avail=300; blob_calls=0;
+  write_slot_('h',48,{100,1,1,0}); CHECK(blob_calls==0 && !f.nvs_known);
+  stats_rc=ESP_OK;
 }
 
 TEST(confirm_handler_on_only_exact_args){
@@ -885,6 +1881,22 @@ TEST(energy_undated){
   f=Fixture{}; t=16000; f.acct.roll(2026,12,31); ntp_time.valid=false;
   on_energy(float(5/PULSES_PER_KWH)); ntp_time.valid=true; period_check_();
   CHECK(f.acct.x.unpriced==5 && f.acct.c.yday_pulses<=0);
+}
+// Every acquisition gives the minute energy the delta the accounting added and the timestamp it was dated with; a zero
+// delta too, and an undated one goes as undated, with the clock state "stepped back" as a step back (it clears).
+TEST(minute_energy_gets_the_accounting_delta){
+  f=Fixture{}; t=16000; ntp_time.valid=true; ntp_time.timestamp=1798754461; f.acct.roll(2027,1,1);
+  f.ec.feed(0,t-2000); int n=minute_calls;
+  on_energy(float(5/PULSES_PER_KWH));
+  CHECK(minute_calls==n+1 && minute_call.d==5 && f.acct.c.pulses==5 && minute_call.ms==16000 &&
+        minute_call.epoch==1798754461 && minute_call.dated && !minute_call.back);
+  t=18000; on_energy(float(5/PULSES_PER_KWH));
+  CHECK(minute_calls==n+2 && minute_call.d==0 && minute_call.dated);
+  t=20000; ntp_time.valid=false; on_energy(float(8/PULSES_PER_KWH)); ntp_time.valid=true;
+  CHECK(minute_calls==n+3 && minute_call.d==3 && !minute_call.dated && !minute_call.back && f.acct.x.unpriced==3);
+  f.sched.clock=ClockState::STEPPED_BACK; t=22000; on_energy(float(9/PULSES_PER_KWH));
+  CHECK(minute_calls==n+4 && minute_call.d==1 && !minute_call.dated && minute_call.back && f.acct.x.unpriced==4);
+  ntp_time.timestamp=1798754400;
 }
 TEST(budget_both_stages){
   f=Fixture{}; t=16000; ntp_time.valid=true; monthly_budget.state=10.0f;
@@ -920,7 +1932,7 @@ TEST(learn_sparse_run){
 }
 TEST(health_missing_day_gap){
   HealthState h=health_blank(0); h.alerted=1; h.normal_streak=1; h.last_day=1009;
-  auto days=s2_days(12,2); days[10].flags=B_MISSING; s2_eval(h,days);
+  auto days=health_days(12,2); days[10].flags=B_MISSING; health_eval(h,days);
   CHECK(h.normal_streak==0);
 }
 // Safe mode skips unit_boot; the fallback access point must take the unit's own password, not the
@@ -936,6 +1948,37 @@ TEST(safe_mode_without_unit_ap_keeps_fleet){
   safe_mode_entered();
   CHECK(f.safe_mode && wifi::wi.ap.password=="fleet-ap-pass");
   f.safe_mode=false; pin_direct_=false;
+}
+// The SSH status: the real snapshot_() with fake entities and one 64-bit clock behind millis() (its low 32 bits, as
+// on the plug) and millis_64(). The uptime keeps counting past the 32-bit wrap of millis() at 49.7 days.
+namespace sshuptime {
+uint64_t clock64=0;
+uint32_t millis(){return static_cast<uint32_t>(clock64);}
+uint64_t millis_64(){return clock64;}
+uint32_t esp_get_free_heap_size(){return 100000;}
+struct Mutex {};
+struct LockGuard {explicit LockGuard(Mutex&){}};
+struct Entity {bool state=false;};
+struct Value {float state=0;};
+struct Led {struct {bool is_on() const {return false;}} remote_values;};
+struct SSHConsole {
+  void snapshot_();
+  uint32_t status_ms_{0};
+  std::atomic<bool> relay_on_{false}, led_on_{false};
+  Entity relay_obj_; Led led_obj_; Value value_obj_;
+  Entity *relay_=&relay_obj_; Led *led_=&led_obj_;
+  Value *voltage_=&value_obj_, *current_=&value_obj_, *power_=&value_obj_, *ntc_=&value_obj_;
+  Mutex status_mu_;
+  char status_buf_[1024]{};
+};
+''' + extract_ssh("void SSHConsole::snapshot_()") + r'''
+TEST(SSH_status_uptime_counts_past_the_32_bit_millis_wrap){
+  SSHConsole c;
+  clock64=4294967295ULL; c.snapshot_();
+  CHECK(strstr(c.status_buf_,"uptime:    4294967 s\r\n")!=nullptr);
+  clock64=4294968296ULL; c.snapshot_();
+  CHECK(strstr(c.status_buf_,"uptime:    4294968 s\r\n")!=nullptr);
+}
 }
 TEST(measure_baseline){
   printf("bytes cp=%zu extra=%zu open=%zu slot=%zu control=%zu vq=%zu counters=%zu budget=%zu\n",
@@ -956,6 +1999,6 @@ with tempfile.TemporaryDirectory() as d:
     p=Path(d)/"prog.cpp"
     p.write_text(src)
     exe=Path(d)/"prog"
-    subprocess.run(["g++","-std=c++17","-Wall","-Wextra","-Werror","-Wno-unused-parameter","-Iwork","-Itests",
+    subprocess.run(["g++","-std=c++17","-pthread","-Wall","-Wextra","-Werror","-Wno-unused-parameter","-Iwork","-Itests",
                     str(p),"-o",str(exe)],check=True)
     raise SystemExit(subprocess.run([exe],env=dict(os.environ,TZ="TST-2TDT,M3.5.0/3,M10.5.0/4")).returncode)

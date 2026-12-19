@@ -4,7 +4,7 @@
 # verify.sh use exactly these bytes. Only the app image: no package, bootloader or partition table. Between the
 # compile and the copy, tests/generated_gate.py checks the upload gate in the generated source and
 # tests/stack_report.py prints the stack frames of the web handlers and the largest ones; a web server task frame
-# larger than its stack minus 1500 B stops here, like a failed gate.
+# larger than its stack minus 1500 B, or an SSH console frame over 1536 B or dynamic, stops here, like a failed gate.
 # Needs work/secrets.yaml (fleet values) only; no unit file, no jump host. Usage: scripts/build.sh
 set -eu
 [ "$#" -eq 0 ] || { echo "usage: scripts/build.sh"; exit 2; }

@@ -1142,6 +1142,12 @@ TEST(ipv4_canonical_unicast) {
   for (const char *b : nouni) CHECK(ipv4_parse(b, v) && !ipv4_unicast(b, v));
 }
 
+// A staged string of L bytes with its terminator takes one header entry and one 32-byte data entry per started 32 bytes.
+TEST(nvs_string_entries) {
+  CHECK(nvs_str_entries(1) == 2 && nvs_str_entries(32) == 2 && nvs_str_entries(33) == 3);
+  CHECK(nvs_str_entries(1537) == 50);
+}
+
 // Room for a checkpoint is counted in NVS entries; the save generation sits in the flags (old records: 0).
 TEST(checkpoint_generation_and_room) {
   CHECK(nvs_entries(32) == 3 && nvs_entries(33) == 4 && nvs_entries(1) == 3);
@@ -1197,6 +1203,39 @@ TEST(ctrl_log_names_the_client) {
   Controller::entry_text(k.log[3], t, sizeof t);
   CHECK(strncmp(t, "ON by user", 10) == 0 && !strstr(t, "("));
   CHECK(offsetof(LogEntry, seq) == 16);  // same layout as before the tag
+}
+
+// The relay held on through an upload restart is logged as the upload hold, not as the power-on state; a power-on
+// boot or a software restart without the hold that closes once the inputs are trusted keeps the power-on text.
+TEST(ctrl_log_names_the_upload_hold) {
+  Record on = Controller::blank();
+  on.wanted = 1;
+  on.closes = 7;
+  char t[96];
+  Controller k;
+  k.rec = on;
+  MockIo io;
+  k.boot(BootKind::SOFTWARE, sw_restore_wanted(on, true), 0, ready_ctx(), io, true);
+  Controller::entry_text(k.last, t, sizeof t);
+  CHECK(k.cmd && k.kept_pending && k.rec.closes == 7 && io.pin_on == 1);
+  CHECK(strcmp(t, "ON by upload hold") == 0);
+  Controller p;
+  p.rec = on;
+  MockIo io2;
+  p.boot(BootKind::POWER_ON, true, 0, ready_ctx(), io2);
+  for (uint64_t ms = 1000; ms < 70000 && !p.cmd; ms += 1000) p.tick(ms, ready_ctx(), io2);
+  Controller::entry_text(p.last, t, sizeof t);
+  CHECK(p.cmd && p.rec.closes == 8 && io2.pin_on == 1);
+  CHECK(strcmp(t, "ON by power-on state") == 0);
+  Controller w;
+  w.rec = on;
+  MockIo io3;
+  w.boot(BootKind::SOFTWARE, sw_restore_wanted(on, true), 0, ready_ctx(), io3);
+  CHECK(!w.cmd && !w.kept_pending && w.boot_pending);
+  for (uint64_t ms = 1000; ms < 70000 && !w.cmd; ms += 1000) w.tick(ms, ready_ctx(), io3);
+  Controller::entry_text(w.last, t, sizeof t);
+  CHECK(w.cmd && w.rec.closes == 8 && io3.pin_on == 1);
+  CHECK(strcmp(t, "ON by power-on state") == 0);
 }
 
 TEST(power_factor_signed_and_plausible) {
@@ -1530,6 +1569,45 @@ TEST(protection_overload_from_first_trusted_frame) {
   CHECK(secs(4200) == 0.0);
   CHECK(secs(4600) == 0.0);
   CHECK(secs(2999) < 0);
+}
+
+// The close gate and the running protection see the same overload on one trusted frame: the raw F_OVERLOAD bit of
+// close_faults equals Protection::overload, and both equal the expected value, at the limits, one representable value
+// below them, with one channel not finite (an infinite reading is no reading, NaN alone cannot show that), and with a
+// negative current (only power counts by magnitude). The trip policy around it is tested above.
+TEST(overload_close_gate_equals_protection) {
+  const Limits l = effective(defaults());
+  const float p = l.p_lim, i = l.i_lim;
+  const float p_lo = std::nextafter(p, 0.0f), i_lo = std::nextafter(i, 0.0f);
+  struct Row {
+    float w, i;
+    bool over;
+  };
+  const Row rows[] = {
+      {p, 1, true},           {-p, 1, true},          {p_lo, 1, false},      {-p_lo, 1, false},
+      {100, i, true},         {100, i_lo, false},     {NAN, 14, true},       {3500, NAN, true},
+      {NAN, NAN, false},      {p_lo, i_lo, false},    {INFINITY, 1, false},  {-INFINITY, 1, false},
+      {100, INFINITY, false}, {100, -i, false},
+  };
+  for (const Row &r : rows) {
+    Inputs in;
+    in.frames = 1;
+    in.frame_ms = METER_TRUST_MS + 5000;
+    in.v = 230;
+    in.w = r.w;
+    in.i = r.i;
+    bool gate = (close_faults(in, l) & F_OVERLOAD) != 0;
+    bool prot = Protection::overload(in, l);
+    if (gate != r.over || prot != r.over) {
+      CHECK(gate == r.over);
+      CHECK(prot == r.over);
+      char b[160];
+      snprintf(b, sizeof(b), "%s w=%a i=%a gate=%d protection=%d expected=%d", g_msg.c_str(), (double)r.w,
+               (double)r.i, gate, prot, r.over);
+      g_msg = b;
+      return;
+    }
+  }
 }
 
 TEST(readiness_ages) {
@@ -1936,6 +2014,32 @@ TEST(sched_catchup_single_latest_or_skipped_after_user) {
   CHECK(u.s.hw_dirty);
 }
 
+TEST(sched_resume_applies_missed_off_before_skipped_later_on) {
+  // Down over an OFF at minute 101 and an ON at minute 106: the ON is skipped, the earlier OFF still acts.
+  Event ev[2] = {{101 * 60, 0, false}, {106 * 60, 1, true}};
+  Scheduler s;
+  s.hw_min = 100;
+  Pick pk;
+  CHECK(s.step(ev, 2, 107 * 60, true, 1, false, pk) == Scheduler::ACT);
+  CHECK(pk.any && !pk.ev.on && pk.ev.slot == 0);
+  CHECK(s.hw_min == 107 && s.hw_dirty);
+  CHECK(s.step(ev, 2, 108 * 60, true, 1, false, pk) == Scheduler::NONE);
+  // A switch by hand in this boot skips the missed OFF too.
+  Scheduler u;
+  u.hw_min = 100;
+  CHECK(u.step(ev, 2, 107 * 60, true, 1, true, pk) == Scheduler::SKIPPED);
+  // Not resuming: the latest event (the ON) is the one that acts.
+  Scheduler r;
+  r.hw_min = 100;
+  r.synced = true;
+  r.clock = ClockState::SYNCED;
+  r.last_min = 103;
+  r.cfg_known = true;
+  r.cfg = 1;
+  CHECK(r.step(ev, 2, 107 * 60, true, 1, false, pk) == Scheduler::ACT);
+  CHECK(pk.any && pk.ev.on && pk.ev.slot == 1);
+}
+
 TEST(sched_enabling_or_editing_acts_on_nothing) {
   SchedSim s;
   s.tick(lt(2026, 6, 10, 9, 0));
@@ -1964,6 +2068,38 @@ TEST(sched_next_event_and_first_use) {
   CHECK(s.hw_min == now / 60 && s.hw_dirty);
   int old_last[4] = {0, 2 * 29000000 + 1, 0, 2 * 28000000};
   CHECK(migrate_hw(old_last, 4) == 29000000);
+}
+
+TEST(sched_record_carries_adopted_set) {
+  // The record keeps the set the scheduler adopted (hash | 1, never 0) and the high-water minute; the boot restores
+  // both. A missed OFF at minute 105, the first valid time at minute 107.
+  Event ev[1] = {{105 * 60, 0, false}};
+  Pick pk;
+  for (uint32_t a : {0x1000u, 0x1001u, 0u}) {  // even, odd and zero hash of the applied set
+    Scheduler s;
+    s.hw_min = 100;
+    s.cfg = a;
+    s.cfg_known = true;
+    SchedRecord r = sched_record(s);
+    CHECK(r.version == SCHED_VERSION && r.cfg != 0 && r.cfg == (a | 1u) && r.hw_min == 100);
+    Scheduler same;  // the same set in flash: no change, the missed OFF acts
+    sched_restore(same, r, a);
+    CHECK(same.cfg_known && same.cfg == a && same.hw_min == 100 && !same.hw_dirty);
+    CHECK(same.step(ev, 1, 107 * 60, true, a, false, pk) == Scheduler::ACT && !pk.ev.on);
+    Scheduler other;  // another set in flash (applied before a restart, record write lost): a change, nothing acts
+    sched_restore(other, r, a + 2);
+    CHECK(other.cfg_known && other.cfg != a + 2 && other.hw_min == 100 && !other.hw_dirty);
+    CHECK(other.step(ev, 1, 107 * 60, true, a + 2, false, pk) == Scheduler::NONE);
+    CHECK(other.hw_min == 107 && other.hw_dirty && sched_record(other).cfg == ((a + 2) | 1u));
+  }
+  // An older record (cfg 0): the set in flash is adopted, the missed OFF acts, and the record is written again with
+  // the adopted set.
+  Scheduler o;
+  sched_restore(o, SchedRecord{SCHED_VERSION, 0, 100}, 0x2000u);
+  CHECK(o.cfg_known && o.cfg == 0x2000u && o.hw_min == 100 && o.hw_dirty);
+  CHECK(sched_record(o).cfg == 0x2001u && sched_record(o).hw_min == 100);
+  CHECK(o.step(ev, 1, 107 * 60, true, 0x2000u, false, pk) == Scheduler::ACT);
+  CHECK(sizeof(SchedRecord) == 16);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2090,6 +2226,488 @@ TEST(power_ring_bins_missing_and_clipped) {
   CHECK(r.at(8).dw == 32767 && (r.at(8).flags & PB_CLIPPED));
   for (uint64_t t = 90000; t < 90000 + 400 * 10000ull; t += 10000) r.frame(1, t);
   CHECK(r.count == PowerRing::N);
+}
+
+// Load steps: trusted frames every 2 s from 20 s after boot (step_t), the number of steps accepted.
+static uint64_t step_t;
+static int step_feed(StepLog &s, std::initializer_list<float> ws, bool trusted = true) {
+  int n = 0;
+  for (float w : ws) {
+    n += s.feed(step_t, w, trusted) ? 1 : 0;
+    step_t += 2000;
+  }
+  return n;
+}
+
+TEST(load_step_needs_two_frames_beyond) {
+  StepLog s;
+  step_t = 20000;
+  CHECK(step_feed(s, {100, 160, 100}) == 0 && s.count == 0);
+  CHECK(step_feed(s, {100, 40, 100, 100}) == 0 && s.count == 0);  // one frame beyond, then back
+  CHECK(step_feed(s, {120, 124}) == 0 && s.count == 0);           // 24 W: below the threshold
+  // Then 160 and 161: one step from the plateau 100 to the new level, at the time of the first 160 frame.
+  uint64_t first = step_t;
+  CHECK(step_feed(s, {100, 160, 161}) == 1 && s.count == 1);
+  first += 2000;
+  CHECK(s.at(0).from_w == 100 && s.at(0).to_w == 161 && s.at(0).ms == first && s.at(0).seq == 1);
+  CHECK(step_feed(s, {161, 160, 162}) == 0 && s.count == 1);  // the baseline moved
+}
+
+TEST(load_step_drop_and_direction) {
+  StepLog s;
+  step_t = 20000;
+  CHECK(step_feed(s, {100, 100, 40}) == 0);
+  uint64_t first = step_t - 2000;
+  CHECK(step_feed(s, {39}) == 1 && s.at(0).from_w == 100 && s.at(0).to_w == 39 && s.at(0).ms == first);
+  // Beyond in opposite directions does not accept; the second frame is the new candidate with its own time.
+  StepLog o;
+  step_t = 20000;
+  CHECK(step_feed(o, {100, 160}) == 0);
+  first = step_t;
+  CHECK(step_feed(o, {40, 41}) == 1 && o.count == 1 && o.at(0).from_w == 100 && o.at(0).to_w == 41 &&
+        o.at(0).ms == first);
+}
+
+TEST(load_step_gap_and_untrusted_reseed) {
+  StepLog s;
+  step_t = 20000;
+  step_feed(s, {100, 100});
+  step_t += 2000;  // one frame missing: 4 s between frames
+  CHECK(step_feed(s, {160, 160}) == 0 && s.count == 0);
+  step_feed(s, {160, 220});
+  step_t += 2000;  // the candidate does not survive the gap
+  CHECK(step_feed(s, {221, 221}) == 0 && s.count == 0);
+  step_feed(s, {221, 280});
+  CHECK(step_feed(s, {280}, false) == 0 && step_feed(s, {281, 281}) == 0 && s.count == 0);
+  step_feed(s, {281});
+  CHECK(step_feed(s, {340}) == 0 && !s.feed(step_t, NAN, true) && (step_t += 2000) && step_feed(s, {341}) == 0 &&
+        s.count == 0);
+  CHECK(step_feed(s, {400, 400}) == 1 && s.at(0).from_w == 341);  // seeded at 341 after the bad frame
+}
+
+TEST(load_step_reseed_on_relay_edge_and_calibration) {
+  StepLog s;
+  step_t = 20000;
+  step_feed(s, {100, 160});
+  s.reseed(step_t - 1000);  // a calibration change between the frames
+  CHECK(step_feed(s, {161, 161}) == 0 && s.count == 0);
+  // A trip on the frame at step_t: the relay edge re-seeds before that frame is fed, which then does not count,
+  // and the frames after it seed the new baseline (no step from 3000 W to 0).
+  step_feed(s, {3000});
+  s.edge(step_t);
+  CHECK(step_feed(s, {3000}) == 0);
+  CHECK(step_feed(s, {0, 0, 0}) == 0 && s.count == 0);
+  // The same poll fed twice is not a second frame.
+  CHECK(step_feed(s, {0, 60}) == 0);
+  step_t -= 2000;
+  CHECK(step_feed(s, {60}) == 0 && s.count == 0);
+  uint64_t first = step_t - 2000;
+  CHECK(step_feed(s, {61}) == 1 && s.at(0).ms == first && s.at(0).from_w == 0);
+}
+
+// The first frame after a relay edge covers part of the time before it (the meter integrates over its poll): it does
+// not become the plateau whatever its time after the edge (also 3 s, or later after a gap), and an untrusted frame
+// before it does not take its place. The next full frame does; a real step after it is still logged.
+TEST(load_step_partial_frame_after_relay_edge) {
+  for (uint64_t first : {1000ull, 2000ull, 3000ull, 3500ull}) {
+    StepLog s;
+    step_t = 20000;
+    step_feed(s, {0, 0});
+    uint64_t edge = step_t;
+    s.edge(edge);
+    step_t = edge + first;
+    CHECK(step_feed(s, {500, 1000, 1000, 1000}) == 0 && s.count == 0);
+    CHECK(step_feed(s, {1500, 1500}) == 1 && s.at(0).from_w == 1000 && s.at(0).to_w == 1500);
+  }
+  StepLog s;
+  step_t = 20000;
+  step_feed(s, {0, 0});
+  s.edge(step_t);
+  step_t += 1000;
+  CHECK(step_feed(s, {0}, false) == 0 && step_feed(s, {500, 1000, 1000, 1000}) == 0 && s.count == 0);
+}
+
+TEST(load_step_quiet_period) {
+  StepLog s;
+  step_t = 20000;
+  CHECK(step_feed(s, {100, 160, 160}) == 1);  // accepted at 24 s, quiet until 34 s
+  CHECK(step_feed(s, {220, 220, 220, 220}) == 0 && s.count == 1);
+  CHECK(step_t == 34000 && step_feed(s, {220, 220}) == 1 && s.count == 2);
+  CHECK(s.at(1).ms == 34000 && s.at(1).from_w == 160 && s.at(1).to_w == 220 && s.at(1).seq == 2);
+}
+
+TEST(load_step_ring_keeps_last_four) {
+  StepLog s;
+  step_t = 20000;
+  step_feed(s, {0});
+  int n = 0;
+  for (int k = 1; k <= 5; k++) {
+    float w = (float) (k * 100);
+    n += step_feed(s, {w, w, w, w, w, w, w});
+  }
+  CHECK(n == 5 && s.count == StepLog::N && s.seq == 5);
+  for (int k = 0; k < StepLog::N; k++) {
+    CHECK(s.at(k).seq == (uint32_t) (k + 2) && s.at(k).from_w == (k + 1) * 100 && s.at(k).to_w == (k + 2) * 100);
+    if (k > 0) CHECK(s.at(k).ms > s.at(k - 1).ms);
+  }
+  s.reseed(step_t);  // keeps the entries and the numbering
+  step_t += 2000;
+  CHECK(step_feed(s, {0, 0, 0}) == 0 && step_feed(s, {80, 80}) == 1 && s.at(3).seq == 6 && s.at(0).seq == 3);
+}
+
+TEST(load_step_watts_clamped) {
+  StepLog s;
+  step_t = 20000;
+  CHECK(step_feed(s, {0, 40000, 40000}) == 1 && s.at(0).to_w == 32767);
+  CHECK(step_feed(s, {45000, 45000, 45000, 45000, 45000, 45000}) == 0);  // the same clamped plateau
+  CHECK(step_feed(s, {-40000, -40000}) == 1 && s.at(1).from_w == 32767 && s.at(1).to_w == -32768);
+}
+
+// Minute energy: the accounting path of glue/energy.h on the host (meter counter, calibration scale, Accounting with
+// the day roll before the add) and the minute log fed with the same delta and the same timestamp. Acquisitions every
+// 2 s at odd seconds, 30 per minute.
+struct MinuteSim {
+  EnergyCounter ec;
+  PulseScale ps;
+  Accounting acct;
+  MinuteLog log;
+  double kwh = 0;
+  uint64_t ms = 20000;
+  int64_t epoch = 0;
+  float gain = 1.0f, price = 0.15f;
+  bool back = false;  // the scheduler's clock state is "stepped back": the acquisitions are undated
+  // Starts so that the first acquisition is at second 1 of UTC minute m.
+  explicit MinuteSim(int64_t m) : epoch(m * 60 - 1) {}
+  // One acquisition `dt` ms after the last one at `w` watts; the clock moved by `de` s (dt / 1000 by default).
+  void acq(float w, bool dated = true, uint64_t dt = 2000, int64_t de = INT64_MIN) {
+    this->ms += dt;
+    this->epoch += de == INT64_MIN ? (int64_t) (dt / 1000) : de;
+    this->kwh += (double) w * (double) dt / 3.6e9;
+    uint32_t d = this->ps.scale(this->ec.feed((float) this->kwh, this->ms), this->gain);
+    dated = dated && !this->back;
+    if (dated) {
+      time_t t = (time_t) this->epoch;
+      struct tm lt{};
+      localtime_r(&t, &lt);
+      this->acct.roll(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+    }
+    this->acct.add(d, dated ? this->price : NAN, dated);
+    this->log.feed(this->ms, this->epoch, dated, this->back, d);
+  }
+  void minute(float w) {
+    for (int k = 0; k < 30; k++) this->acq(w);
+  }
+  // Dated pulses so far (the undated ones are not in any minute).
+  uint64_t dated() const { return this->acct.c.pulses - this->acct.x.unpriced; }
+  bool has(int64_t m) const {
+    for (int k = 0; k < this->log.count; k++) {
+      if (this->log.at(k).utc_minute == m) return true;
+    }
+    return false;
+  }
+};
+
+TEST(minute_energy_equals_accounting_across_hour) {
+  const int64_t M = 1800000000 / 60 - 3;  // 07:57 UTC; M + 3 is 08:00
+  MinuteSim s(M);
+  s.gain = 1.05f;  // the calibration scale is in the delta
+  s.minute(500);
+  uint64_t a0 = s.dated();
+  s.minute(1000);
+  uint64_t a1 = s.dated();
+  s.minute(2000);
+  uint64_t a2 = s.dated();
+  s.minute(1000);  // 07:59 -> 08:00
+  uint64_t a3 = s.dated();
+  s.acq(1000);  // closes 08:00
+  CHECK(s.log.count == 3);
+  CHECK(s.log.at(0).utc_minute == M + 3 && (s.log.at(0).utc_minute * 60) % 3600 == 0 &&
+        s.log.at(1).utc_minute == M + 2 && s.log.at(2).utc_minute == M + 1);
+  CHECK(s.log.at(0).pulses == a3 - a2 && s.log.at(1).pulses == a2 - a1 && s.log.at(2).pulses == a1 - a0);
+  CHECK(s.log.at(0).pulses + s.log.at(1).pulses + s.log.at(2).pulses == a3 - a0);
+  CHECK(!s.log.at(0).partial && !s.log.at(1).partial && !s.log.at(2).partial);
+  // Wh by the accounting's conversion: 1 kW for a minute x 1.05, within one pulse.
+  CHECK(minute_wh(s.log.at(0).pulses) == (double) (a3 - a2) / PULSES_PER_KWH * 1000.0);
+  CHECK(std::fabs(minute_wh(s.log.at(0).pulses) - 17.5) <= 2 * 1000.0 / PULSES_PER_KWH);
+}
+
+TEST(minute_energy_boot_minute_partial) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  s.minute(300);
+  CHECK(s.log.count == 0);  // the open minute is not shown
+  s.minute(300);
+  CHECK(s.log.count == 1 && s.log.at(0).utc_minute == M && s.log.at(0).partial && s.log.at(0).pulses > 0);
+  s.acq(300);
+  CHECK(s.log.count == 2 && s.log.at(0).utc_minute == M + 1 && !s.log.at(0).partial);
+}
+
+TEST(minute_energy_genuine_zero_present) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  s.minute(300);
+  s.minute(300);
+  s.minute(0);
+  s.minute(300);
+  CHECK(s.log.count == 3 && s.log.at(0).utc_minute == M + 2 && s.log.at(0).pulses == 0 && !s.log.at(0).partial &&
+        minute_wh(s.log.at(0).pulses) == 0.0);
+}
+
+TEST(minute_energy_missing_minute_absent) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  s.minute(300);
+  s.minute(300);
+  uint64_t a1 = s.dated();
+  s.minute(300);  // M + 2, the last acquisition at second 59
+  s.acq(300, true, 62000);  // no acquisition in M + 3: the next one is at second 1 of M + 4
+  for (int k = 0; k < 29; k++) s.acq(300);
+  uint64_t a4 = s.dated();
+  s.acq(300);
+  // Shown: the three minutes before the open one (M + 5) that had acquisitions; M + 3 is absent, not zero.
+  CHECK(s.log.count == 2 && s.log.at(0).utc_minute == M + 4 && s.log.at(1).utc_minute == M + 2 && !s.has(M + 3));
+  // Both sides of the gap are partial (the tail of M + 2 and the gap's energy went to M + 4).
+  CHECK(s.log.at(0).partial && s.log.at(1).partial);
+  CHECK(s.log.at(0).pulses + s.log.at(1).pulses == a4 - a1);
+  // A long gap drops the minutes older than three before the new one: no stale entry.
+  for (int k = 0; k < 29; k++) s.acq(300);
+  s.acq(300, true, 600000);
+  CHECK(s.log.count == 0);
+  s.acq(300);
+  CHECK(s.log.count == 1 && s.log.at(0).utc_minute == M + 15 && s.log.at(0).partial);
+}
+
+TEST(minute_energy_local_midnight) {
+  const int64_t M = 1799964000 / 60;  // 2027-01-15 00:00 in the test zone (22:00 UTC)
+  MinuteSim s(M - 3);
+  s.minute(1000);
+  uint64_t d0 = s.acct.c.pulses - s.acct.c.day_start;
+  s.minute(1000);  // 23:58
+  s.minute(2000);  // 23:59
+  s.minute(1000);  // 00:00
+  uint64_t today = s.acct.c.pulses - s.acct.c.day_start;
+  s.acq(1000);
+  CHECK(s.log.count == 3 && s.log.at(0).utc_minute == M && s.log.at(0).pulses == today);
+  CHECK(s.acct.c.yday_pulses >= 0 && s.log.at(1).pulses + s.log.at(2).pulses == (uint64_t) s.acct.c.yday_pulses - d0);
+}
+
+TEST(minute_energy_dst_fall_back_utc_keys) {
+  const int64_t M = 1792890000 / 60;  // 2026-10-25 01:00 UTC: 03:59 summer time is followed by 03:00 winter time
+  MinuteSim s(M - 3);
+  s.minute(500);
+  uint64_t a0 = s.dated();
+  s.minute(500);
+  s.minute(800);
+  s.minute(500);
+  uint64_t a3 = s.dated();
+  s.acq(500);
+  time_t t0 = (time_t) (s.log.at(0).utc_minute * 60), t1 = (time_t) (s.log.at(1).utc_minute * 60);
+  struct tm l0{}, l1{};
+  localtime_r(&t0, &l0);
+  localtime_r(&t1, &l1);
+  CHECK(l0.tm_hour == 3 && l0.tm_min == 0 && l1.tm_hour == 3 && l1.tm_min == 59);  // the local clock went back
+  CHECK(s.log.count == 3 && s.log.at(0).utc_minute == M && s.log.at(1).utc_minute == M - 1 &&
+        s.log.at(2).utc_minute == M - 2);
+  CHECK(s.log.at(0).pulses + s.log.at(1).pulses + s.log.at(2).pulses == a3 - a0);
+}
+
+TEST(minute_energy_clock_step_back_clears) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  for (int k = 0; k < 4; k++) s.minute(300);
+  s.acq(300);
+  CHECK(s.log.count == 3);
+  s.acq(300, true, 2000, -120);  // two minutes back: second 1 of M + 2
+  CHECK(s.log.count == 0);
+  for (int k = 0; k < 29; k++) s.acq(300);  // the rest of M + 2
+  s.minute(300);
+  CHECK(s.log.count == 1 && s.log.at(0).utc_minute == M + 2 && s.log.at(0).partial);  // the first after the clear
+  s.acq(300);
+  CHECK(s.log.count == 2 && !s.log.at(0).partial);
+  // A step back inside one minute (here 10 s) clears too: that minute would hold more than a minute of energy.
+  for (int k = 0; k < 10; k++) s.acq(300);
+  s.acq(300, true, 2000, -10);
+  CHECK(s.log.count == 0);
+}
+
+// The scheduler saw the step back first (its high-water minute is ahead of the clock): the accounting leaves the
+// acquisitions undated, and the minutes from before the step are cleared, also when the clock is then set forward.
+TEST(minute_energy_scheduler_step_back_clears) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  for (int k = 0; k < 4; k++) s.minute(300);
+  s.acq(300);
+  CHECK(s.log.count == 3);
+  s.back = true;
+  for (int k = 0; k < 5; k++) s.acq(300);
+  CHECK(s.log.count == 0);
+  s.back = false;
+  for (int k = 0; k < 24; k++) s.acq(300);  // the rest of M + 4
+  s.acq(300);
+  CHECK(s.log.count == 1 && s.log.at(0).utc_minute == M + 4 && s.log.at(0).partial);
+}
+
+TEST(minute_energy_clock_step_forward_partial) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  s.minute(300);
+  for (int k = 0; k < 10; k++) s.acq(300);  // M + 1 up to second 19
+  s.acq(300, true, 2000, 30);  // 30 s forward, still in M + 1
+  for (int k = 0; k < 5; k++) s.acq(300);
+  s.minute(300);
+  CHECK(s.log.count == 2 && s.log.at(0).utc_minute == M + 1 && s.log.at(0).partial);
+  s.acq(300);
+  CHECK(s.log.count == 3 && s.log.at(0).utc_minute == M + 2 && !s.log.at(0).partial);
+  // 150 s forward across minutes: the minute left and the one entered are partial, the skipped ones absent.
+  for (int k = 0; k < 29; k++) s.acq(300);
+  s.acq(300, true, 2000, 150);  // from second 59 of M + 3 to second 29 of M + 6
+  for (int k = 0; k < 15; k++) s.acq(300);
+  CHECK(s.log.count == 1 && s.log.at(0).utc_minute == M + 3 && s.log.at(0).partial);
+  s.acq(300);
+  CHECK(s.log.count == 1 && s.log.at(0).utc_minute == M + 6 && s.log.at(0).partial && !s.has(M + 4) &&
+        !s.has(M + 5));
+}
+
+TEST(minute_energy_unsynced_skipped) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  s.minute(300);
+  s.minute(300);  // M + 1 clean
+  uint64_t a0 = s.dated();
+  for (int k = 0; k < 10; k++) s.acq(300);
+  for (int k = 0; k < 5; k++) s.acq(300, false);  // M + 2: 10 s without a valid clock
+  for (int k = 0; k < 15; k++) s.acq(300);
+  for (int k = 0; k < 25; k++) s.acq(300);
+  for (int k = 0; k < 10; k++) s.acq(300, false);  // second 51 of M + 3 to second 9 of M + 4
+  for (int k = 0; k < 25; k++) s.acq(300);
+  uint64_t a4 = s.dated();
+  s.acq(300);
+  CHECK(s.acct.x.unpriced > 0);
+  CHECK(s.log.count == 3 && s.log.at(0).utc_minute == M + 4 && s.log.at(0).partial && s.log.at(1).partial &&
+        s.log.at(2).partial);
+  // The undated pulses are in no minute: the minutes sum to the dated accounting difference.
+  uint64_t sum = s.log.at(0).pulses + s.log.at(1).pulses + s.log.at(2).pulses;
+  CHECK(sum == a4 - a0);
+  s.minute(300);
+  CHECK(s.log.at(0).utc_minute == M + 5 && !s.log.at(0).partial);
+}
+
+// With readings 1 s apart one undated reading leaves no gap above 3 s between the dated ones: the undated mark itself
+// makes its minute partial, and the next minute too when the minute changes right after it (with 2 s readings the gap
+// rule would mark them as well).
+TEST(minute_energy_undated_with_1s_readings) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  for (int k = 0; k < 120; k++) s.acq(300, true, 1000);  // M (boot), M + 1
+  for (int k = 0; k < 29; k++) s.acq(300, true, 1000);   // M + 2 up to second 28
+  s.acq(300, false, 1000);                               // second 29 undated, dated readings around it in M + 2
+  for (int k = 0; k < 90; k++) s.acq(300, true, 1000);   // the rest of M + 2, M + 3
+  s.acq(300, true, 1000);                                // closes M + 3
+  CHECK(s.log.count == 3 && s.log.at(0).utc_minute == M + 3 && !s.log.at(0).partial && s.log.at(1).partial &&
+        !s.log.at(2).partial);
+  for (int k = 0; k < 58; k++) s.acq(300, true, 1000);  // M + 4 up to second 58
+  s.acq(300, false, 1000);                              // second 59 undated: the minute changes after it
+  for (int k = 0; k < 60; k++) s.acq(300, true, 1000);  // M + 5
+  s.acq(300, true, 1000);                               // closes M + 5
+  CHECK(s.log.at(0).utc_minute == M + 5 && s.log.at(0).partial && s.log.at(1).utc_minute == M + 4 &&
+        s.log.at(1).partial && s.log.at(2).utc_minute == M + 3);
+  for (int k = 0; k < 60; k++) s.acq(300, true, 1000);
+  CHECK(s.log.at(0).utc_minute == M + 6 && !s.log.at(0).partial);
+}
+
+TEST(minute_energy_not_cost) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim a(M), b(M);
+  b.price = 0.09226f;
+  for (int k = 0; k < 4; k++) {
+    a.minute(1500);
+    b.minute(1500);
+  }
+  a.acq(1500);
+  b.acq(1500);
+  CHECK(a.acct.c.cost != b.acct.c.cost && a.log.count == 3 && b.log.count == 3);
+  for (int k = 0; k < 3; k++) {
+    CHECK(a.log.at(k).pulses == b.log.at(k).pulses && minute_wh(a.log.at(k).pulses) == minute_wh(b.log.at(k).pulses) &&
+          minute_wh(a.log.at(k).pulses) > 0.0);
+  }
+}
+
+TEST(minute_energy_calibration_clears) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  for (int k = 0; k < 3; k++) s.minute(300);
+  s.acq(300);
+  CHECK(s.log.count == 3);
+  s.log.clear(MinuteClear::CALIBRATION);  // a calibration change
+  s.gain = 1.08f;
+  CHECK(s.log.count == 0);
+  for (int k = 0; k < 29; k++) s.acq(300);
+  s.acq(300);
+  CHECK(s.log.count == 1 && s.log.at(0).utc_minute == M + 3 && s.log.at(0).partial);
+}
+
+// The log keeps the reason and the minutes dropped by the last clear that dropped any: none after a boot and for a
+// clear of an empty log; the newest dropped minute (the open one at the clear, also for a clock step back) and a mask
+// of the minutes with entries back from it (bit k: k minutes before); the acquisitions while the scheduler's clock is
+// stepped back record it at the first of them (the later ones find the log empty and keep it); a later clear
+// replaces it.
+TEST(minute_energy_clear_reason_kept) {
+  const int64_t M = 1800000000 / 60;
+  MinuteSim s(M);
+  CHECK(s.log.clear_why == MinuteClear::NONE);
+  s.log.clear(MinuteClear::CALIBRATION);
+  CHECK(s.log.clear_why == MinuteClear::NONE);  // nothing dropped
+  for (int k = 0; k < 3; k++) s.minute(300);
+  s.acq(300);  // second 1 of M + 3, the open minute
+  s.log.clear(MinuteClear::CALIBRATION);
+  CHECK(s.log.clear_why == MinuteClear::CALIBRATION && s.log.clear_minute == M + 3 && s.log.clear_mask == 0xF);
+  s.log.clear(MinuteClear::CLOCK);  // the log is empty: kept
+  CHECK(s.log.clear_why == MinuteClear::CALIBRATION && s.log.clear_minute == M + 3 && s.log.clear_mask == 0xF);
+  for (int k = 0; k < 29; k++) s.acq(300);
+  s.minute(300);
+  s.acq(300);                    // second 1 of M + 5
+  s.acq(300, true, 2000, -120);  // back to second 1 of M + 3
+  CHECK(s.log.count == 0 && s.log.clear_why == MinuteClear::CLOCK && s.log.clear_minute == M + 5 &&
+        s.log.clear_mask == 0x7);  // M + 5 open, M + 3 and M + 4 closed
+  for (int k = 0; k < 29; k++) s.acq(300);
+  s.acq(300);  // second 1 of M + 4
+  s.back = true;
+  for (int k = 0; k < 5; k++) s.acq(300);
+  CHECK(s.log.count == 0 && s.log.clear_why == MinuteClear::CLOCK && s.log.clear_minute == M + 4 &&
+        s.log.clear_mask == 0x3);
+  s.back = false;
+  s.acq(300);
+  s.log.clear(MinuteClear::CALIBRATION);
+  CHECK(s.log.clear_why == MinuteClear::CALIBRATION && s.log.clear_minute == M + 4 && s.log.clear_mask == 0x1);
+}
+
+// The dropped minutes are exactly the ones with entries at the clear: a minute before the boot, minutes of a meter
+// gap and the minutes the clock steps back to are not among them.
+TEST(minute_energy_clear_drops_exact_minutes) {
+  const int64_t M = 1800000000 / 60;
+  {  // boot at second 30 of M, a calibration change at second 40: only M dropped, not M - 1 before the boot
+    MinuteSim s(M);
+    s.acq(300, true, 2000, 31);
+    for (int k = 0; k < 5; k++) s.acq(300);
+    s.log.clear(MinuteClear::CALIBRATION);
+    CHECK(s.log.clear_why == MinuteClear::CALIBRATION && s.log.clear_minute == M && s.log.clear_mask == 0x1);
+  }
+  {  // entries in M, no frames in M + 1 and M + 2, entries in M + 3, a calibration change in M + 3: M and M + 3
+    MinuteSim s(M);
+    s.minute(300);
+    s.acq(300, true, 122000);  // second 1 of M + 3
+    for (int k = 0; k < 10; k++) s.acq(300);
+    s.log.clear(MinuteClear::CALIBRATION);
+    CHECK(s.log.clear_minute == M + 3 && s.log.clear_mask == 0x9);
+  }
+  {  // a step back of 1 h from M + 3: the dropped M .. M + 3, nothing an hour earlier
+    MinuteSim s(M);
+    for (int k = 0; k < 3; k++) s.minute(300);
+    s.acq(300);
+    s.acq(300, true, 2000, -3600);
+    CHECK(s.log.count == 0 && s.log.clear_why == MinuteClear::CLOCK && s.log.clear_minute == M + 3 &&
+          s.log.clear_mask == 0xF);
+  }
 }
 
 TEST(sched_cfg_validation_and_record) {
@@ -2406,6 +3024,78 @@ TEST(crash) {
   CHECK(!o.manual_stop() && o.request(true, Source::SCHEDULE, 60000, {}, io2).accepted && o.cmd);
 }
 
+// A crash boot follows the saved wanted, whatever "Power-on state" is (the glue passes the policy request): saved ON
+// sets the manual stop (a schedule ON is refused, a switch-on by hand clears it); saved off changes nothing.
+TEST(crash_manual_stop_follows_saved_not_policy) {
+  for (int saved = 0; saved < 2; ++saved) {
+    for (int policy = 0; policy < 3; ++policy) {  // 0 Last state, 1 On, 2 Off
+      Controller k; MockIo io; k.rec = Controller::blank(); k.rec.wanted = saved;
+      k.boot(BootKind::CRASH, policy == 0 ? saved != 0 : policy == 1, 0, {}, io);
+      CHECK(!k.cmd && !k.boot_pending && io.pin_on == 0);
+      CHECK(k.manual_stop() == (saved != 0));
+      CHECK(k.request(true, Source::SCHEDULE, 60000, {}, io).accepted == !saved);
+      if (saved) CHECK(k.request(true, Source::USER, 61000, {}, io).accepted && !k.manual_stop() && k.cmd);
+    }
+  }
+}
+
+// A crash in the off phase of "Power cycle once" (saved wanted 0, return pending): the ON was meant at the reset, so
+// it is a crash with a saved ON whatever "Power-on state" is: off, manual stop set and saved, the INTERRUPTED note.
+// A crash during a timed run (saved ON, timed-run flag) does the same, as before.
+TEST(crash_in_power_cycle_off_phase_is_a_crash_with_saved_on) {
+  for (int timed = 0; timed < 2; ++timed) {
+    for (int policy = 0; policy < 3; ++policy) {  // 0 Last state, 1 On, 2 Off
+      Controller k; MockIo io; k.rec = Controller::blank(); Ctx c{}; c.min_off_ms = 1000;
+      CHECK(k.request(true, Source::USER, 5000, c, io).accepted);
+      if (timed) {
+        CHECK(k.start_timer(false, 60000, 6000, io).accepted);
+      } else {
+        CHECK(k.power_cycle(Source::CYCLE, 30000, 10000, c, io).accepted);
+      }
+      Controller n; MockIo io2; n.rec = io.durable;
+      CHECK(timed ? (n.rec.wanted == 1 && (n.rec.reserved & RF_TIMED_RUN))
+                  : (n.rec.wanted == 0 && (n.rec.reserved & RF_RETURN_PENDING)));
+      const bool meant_on = crash_wanted(n.rec);
+      n.boot(BootKind::CRASH, policy == 0 ? n.rec.wanted != 0 : policy == 1, 0, ready_ctx(), io2);
+      for (uint64_t t = 1000; t < 70000; t += 1000) n.tick(t, ready_ctx(), io2);
+      CHECK(!n.cmd && io2.pin_on == 0 && n.boot_interrupted);
+      CHECK(n.manual_stop() && (io2.durable.reserved & RF_MANUAL_STOP));
+      CHECK(!(io2.durable.reserved & (RF_RETURN_PENDING | RF_TIMED_RUN)));
+      CHECK(n.last.src == Source::BOOT && n.last.on && !n.last.accepted && n.last.reason == Reason::INTERRUPTED);
+      CHECK(!n.request(true, Source::SCHEDULE, 80000, ready_ctx(), io2).accepted);
+      CHECK(meant_on);  // the glue's boot report reads the same rule (boot_on_wanted)
+    }
+  }
+}
+
+// The relay right after the boot in words, as Controller::boot decided it (the alert after a restart during a modem
+// power cycle names it): the off phase crash, a power return with "On", an upload restart kept on, a crash while off,
+// a latched trip.
+TEST(boot_relay_text_names_the_boot_decision) {
+  Ctx c{}; c.min_off_ms = 1000;
+  Controller k; MockIo io; k.rec = Controller::blank();
+  CHECK(k.request(true, Source::USER, 5000, c, io).accepted);
+  CHECK(k.power_cycle(Source::CYCLE, 30000, 10000, c, io).accepted);
+  Controller crash; MockIo io2; crash.rec = io.durable;
+  crash.boot(BootKind::CRASH, false, 0, ready_ctx(), io2);
+  CHECK(strcmp(boot_relay_text(crash), "off, manual stop set") == 0);
+  Controller pon; pon.rec = Controller::blank();
+  pon.boot(BootKind::POWER_ON, true, 0, ready_ctx(), io2);
+  CHECK(strcmp(boot_relay_text(pon), "on once the inputs are ready, if the switch-on checks pass") == 0);
+  Controller kept; kept.rec = Controller::blank(); kept.rec.wanted = 1;
+  kept.boot(BootKind::SOFTWARE, true, 0, ready_ctx(), io2, true);
+  CHECK(strcmp(boot_relay_text(kept), "on, kept on through the upload restart") == 0);
+  Controller off; off.rec = Controller::blank();
+  off.boot(BootKind::CRASH, false, 0, ready_ctx(), io2);
+  CHECK(strcmp(boot_relay_text(off), "off") == 0);
+  Controller trip; trip.rec = Controller::blank(); trip.rec.trip_bits = F_OVERLOAD;
+  trip.boot(BootKind::POWER_ON, true, 0, ready_ctx(), io2);
+  CHECK(strcmp(boot_relay_text(trip), "off, trip latched") == 0);
+  Controller stop; stop.rec = Controller::blank(); stop.rec.reserved = RF_MANUAL_STOP;
+  stop.boot(BootKind::POWER_ON, true, 0, ready_ctx(), io2);
+  CHECK(strcmp(boot_relay_text(stop), "off, manual stop set") == 0);
+}
+
 // A voltage trip during a bounded run (timed OFF, scheduled run, auto-off) stays latched with voltage recovery on and
 // the clock unavailable: the trip ends the run. Only an unbounded run recovers (mode 3).
 TEST(trip_deadline) {
@@ -2495,6 +3185,16 @@ TEST(receipt_repeated_on_no_edge) {
   CHECK(r.last.elapsed_s == 10 && r.last.pulses == 10);
   r.observe(false, 12000, a, Source::USER, 4);
   CHECK(r.last.decision == 3);
+}
+// A pulse of the meter frame after the OFF counts in the accounting only: the settled receipt keeps its energy.
+TEST(receipt_pulse_after_off_stays_out) {
+  Accounting a; RunReceipt r;
+  r.observe(true, 1000, a, Source::USER, 1);
+  a.add(10, 0.2f);
+  r.observe(false, 5000, a, Source::USER, 2);
+  a.add(1, 0.2f);
+  r.observe(false, 7000, a, Source::USER, 2);
+  CHECK(a.c.pulses == 11 && r.last.pulses == 10 && std::fabs(r.last.cost - 10 / PULSES_PER_KWH * 0.2) < 1e-9);
 }
 TEST(receipt_trip_ends_run) {
   Controller k; MockIo io; k.rec = Controller::blank(); Accounting a; RunReceipt r;

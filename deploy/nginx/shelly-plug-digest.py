@@ -99,12 +99,15 @@ def ask(unit, method, path, cap):
 
 def route(method, raw):
     """(unit, kind, plug path) for an allowed request, else None."""
-    u = urlsplit(raw)
+    try:
+        u = urlsplit(raw)
+        q = parse_qsl(u.query, keep_blank_values=True, strict_parsing=bool(u.query))
+    except ValueError:  # a malformed target or query field (no "="): not an allowed request
+        return None
     m = re.fullmatch(r"/u/([a-z0-9][a-z0-9-]{0,30})/(state\.json|nonce|confirm|metrics)", u.path)
     if not m or m.group(1) not in UNITS:
         return None
     kind = m.group(2)
-    q = parse_qsl(u.query, keep_blank_values=True, strict_parsing=bool(u.query))
     keys = [k for k, _ in q]
     args = dict(q)
     if len(set(keys)) != len(keys):

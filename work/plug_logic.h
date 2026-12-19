@@ -289,14 +289,18 @@ constexpr float V_SWITCH_MAX = 240.0f;
 inline bool volt_close_ok(const Inputs &in, const Limits &eff, uint64_t now) {
   return volt_in_band(in, eff, now) && in.v <= V_SWITCH_MAX;
 }
+// The overload of one sample, shared by the close gate and the running protection: |W| at or above the power limit
+// or I at or above the current limit; a value that is not finite counts as no reading. Frame trust stays with the
+// callers.
+inline bool overload_sample(const Inputs &in, const Limits &e) {
+  return (std::isfinite(in.w) && std::fabs(in.w) >= e.p_lim) || (std::isfinite(in.i) && in.i >= e.i_lim);
+}
 // Cut-off bits that the latest samples show against the current limits, without the hold times of the trips: a
 // switch-on is refused on them. Untrusted frames of the first 10 s are not used (no switch-on can happen on
 // them anyway). The trips themselves keep their own rules.
 inline uint8_t close_faults(const Inputs &in, const Limits &eff) {
   uint8_t b = 0;
-  if (in.frames > 0 && meter_trusted(in.frame_ms) && ((std::isfinite(in.w) && std::fabs(in.w) >= eff.p_lim) || (std::isfinite(in.i) && in.i >= eff.i_lim))) {
-    b |= F_OVERLOAD;
-  }
+  if (in.frames > 0 && meter_trusted(in.frame_ms) && overload_sample(in, eff)) b |= F_OVERLOAD;
   if (in.temp_seen && std::isfinite(in.t) && in.t > eff.t_lim) b |= F_OVERHEAT;
   return b;
 }
@@ -334,9 +338,7 @@ struct Protection {
     return h && in.frames != first;
   }
 
-  static bool overload(const Inputs &in, const Limits &e) {
-    return (std::isfinite(in.w) && std::fabs(in.w) >= e.p_lim) || (std::isfinite(in.i) && in.i >= e.i_lim);
-  }
+  static bool overload(const Inputs &in, const Limits &e) { return overload_sample(in, e); }
 
   uint8_t evaluate(const Inputs &in, const Limits &lim, uint64_t now) {
     Limits l = effective(lim);
@@ -385,6 +387,9 @@ struct Record {
   uint32_t closes;
   uint32_t reserved;   // RF_* bits
 };
+// A crash boot: whether the relay was meant to be on at the reset: the saved wanted, or a pending power cycle return
+// (its off phase saves wanted 0 with RF_RETURN_PENDING; the ON was due when it ended).
+inline bool crash_wanted(const Record &r) { return r.wanted != 0 || (r.reserved & RF_RETURN_PENDING) != 0; }
 
 struct Io {
   virtual void pin(bool on) = 0;
@@ -424,8 +429,8 @@ struct Snap {
 };
 
 // Which client a user request came from: the web page or the API (one switch, not told apart), the SSH console
-// or the LAN landing page.
-enum class Via : uint8_t { LOCAL = 0, SSH = 1, PAGE = 2 };
+// or the LAN landing page. KEPT marks the power-on state entry of a relay held on through an upload restart.
+enum class Via : uint8_t { LOCAL = 0, SSH = 1, PAGE = 2, KEPT = 3 };
 struct LogEntry {
   uint64_t ms;
   Source src;
@@ -541,7 +546,9 @@ class Controller {
   }
 
   void note_(Source src, bool on, bool accepted, Reason reason, uint64_t now, bool reset = false) {
-    LogEntry e{now, src, on, accepted, reason, reset, deliberate(src) ? this->via : Via::LOCAL, ++this->seq, this->snap};
+    Via origin = deliberate(src) ? this->via : Via::LOCAL;
+    if (src == Source::BOOT && on && accepted && this->kept_pending) origin = Via::KEPT;
+    LogEntry e{now, src, on, accepted, reason, reset, origin, ++this->seq, this->snap};
     this->log[this->log_head] = e;
     this->log_head = (uint8_t) ((this->log_head + 1) % 16);
     if (this->log_n < 16) this->log_n++;
@@ -872,11 +879,12 @@ class Controller {
   }
 
   // Boot. want_on: POWER_ON - the "Power-on state" setting (Last state: the saved wanted);
-  // SOFTWARE - the saved wanted from before the restart. CRASH: always off. A reset during a timed run, a scheduled
-  // run or a power cycle off phase stays off (its deadline is lost). The ON is one attempt once the inputs are ready,
-  // the voltage is inside the limits and the minimum off time has passed, within 60 s of boot; every gate of a normal
-  // ON applies (trip, manual stop, commissioning). It expires at 60 s, also when the minimum off time
-  // is longer (never shortened).
+  // SOFTWARE - the saved wanted from before the restart. CRASH: always off; want_on is replaced by crash_wanted (the
+  // saved wanted or a pending power cycle return; the manual stop follows it, not "Power-on state"). A reset during a
+  // timed run, a scheduled run or a power cycle off phase stays off (its deadline is lost). The ON is one attempt
+  // once the inputs are ready, the voltage is inside the limits and the minimum off time has passed, within 60 s of
+  // boot; every gate of a normal ON applies (trip, manual stop, commissioning). It expires at 60 s, also when the
+  // minimum off time is longer (never shortened).
   // kept: the pad was held on through a planned upload restart (SOFTWARE only, glue/io.h). The relay never opened:
   // the pin is driven on at once (no close counted; the glue releases the hold after this write) and the meter and
   // the temperature must be ready within KEPT_WAIT_MS, else tick() opens it. A timed or scheduled run still stays
@@ -884,6 +892,7 @@ class Controller {
   // is not kept either: the pin is driven off (and the glue releases the hold after this write).
   void boot(BootKind kind, bool want_on, uint64_t now, const Ctx &c, Io &io, bool kept = false) {
     this->boot_kind = kind;
+    if (kind == BootKind::CRASH) want_on = crash_wanted(this->rec);
     this->boot_interrupted = (this->rec.reserved & (RF_TIMED_RUN | RF_RETURN_PENDING)) != 0;
     if (kept && (!c.commissioned || this->latched() || this->manual_stop())) want_on = false;
     if (kept && want_on && kind == BootKind::SOFTWARE && !this->boot_interrupted) {
@@ -899,14 +908,15 @@ class Controller {
       this->boot_deadline = now + BOOT_WAIT_MS;
       return;
     }
-    // A crash with a saved ON stays off until a deliberate ON: the manual stop (saved) also refuses a later
-    // scheduled or timed ON, and a later power return of "Last state". A crash while off changes nothing.
+    // A crash with a saved ON (or in the off phase of a power cycle) stays off until a deliberate ON: the manual stop
+    // (saved) also refuses a later scheduled or timed ON, and a later power return of "Last state". A crash while off
+    // changes nothing.
     this->off_(Source::BOOT, now, c, io, false, kind == BootKind::CRASH && want_on ? uint32_t(RF_MANUAL_STOP) : 0u);
     if (want_on) {
       this->note_(Source::BOOT, true, false, this->boot_interrupted ? Reason::INTERRUPTED : Reason::NOT_POWER_ON, now);
     }
   }
-  // Host tests: true = power-on reset, false = crash.
+  // Host tests: true = power-on reset, false = crash (want_on then ignored: the saved wanted applies).
   void boot(bool want_on, bool power_on_reset, uint64_t now, const Ctx &c, Io &io) {
     this->boot(power_on_reset ? BootKind::POWER_ON : BootKind::CRASH, want_on, now, c, io);
   }
@@ -1026,6 +1036,7 @@ class Controller {
   // Text of a log entry, e.g. "ON by schedule: denied (trip latched)".
   static void entry_text(const LogEntry &e, char *buf, size_t n) {
     const char *who = source_name(e.src);
+    if (e.src == Source::BOOT && e.via == Via::KEPT) who = "upload hold";
     if (e.src == Source::USER && e.via == Via::SSH) who = "user (SSH)";
     if (e.src == Source::USER && e.via == Via::PAGE) who = "user (LAN page)";
     if (e.reset) {
@@ -1048,6 +1059,16 @@ class Controller {
 // pin state kept in RTC memory over the restart (pin_was_on). A trip or OFF whose save failed left the pin off, so
 // it is never undone by the older saved record.
 inline bool sw_restore_wanted(const Record &r, bool pin_was_on) { return r.wanted != 0 && pin_was_on; }
+// The relay right after Controller::boot, in words (the "modem cycle interrupted" alert). A pending power-on ON is
+// refused by a latched trip or a manual stop, so those come first.
+inline const char *boot_relay_text(const Controller &k) {
+  if (k.kept_pending) return "on, kept on through the upload restart";
+  if (k.cmd) return "on";
+  if (k.latched()) return "off, trip latched";
+  if (k.manual_stop()) return "off, manual stop set";
+  if (k.boot_pending) return "on once the inputs are ready, if the switch-on checks pass";
+  return "off";
+}
 // The pad was held on for this restart (glue/io.h): only after a software reset, never after a crash or power-on.
 inline bool kept_through_restart(BootKind kind, bool pin_held) { return kind == BootKind::SOFTWARE && pin_held; }
 
@@ -1557,8 +1578,8 @@ struct Accounting {
 // Receipt of the last run, RAM only (lost at a restart, never written to flash). It only observes the relay:
 // started at the OFF->ON edge (a repeated ON is no edge), settled at ON->OFF with the run's time, energy, cost and
 // unpriced energy (counted without a valid clock, so without cost: the cost is partial), what ended it and its
-// decision number. Energy and cost count up to the OFF decision; the meter frame after it (at most 2 s of energy) is
-// not in it. A run already on at boot (kept on through the upload restart) is partial: its time before the restart
+// decision number. Energy and cost are the difference of the last meter readings before the ON and the OFF: the
+// pulses after the last frame before the OFF are not in it (one 2 s frame normally, more after missing frames). A run already on at boot (kept on through the upload restart) is partial: its time before the restart
 // is not in it.
 struct RunReceipt {
   struct Result {
@@ -1937,6 +1958,180 @@ struct PowerRing {
   const PowerBin &at(int k) const { return this->bins[(this->head + N - this->count + k) % N]; }
 };
 
+// The last 4 sustained load steps (RAM only, since boot; shown in the power history): a power change of at least
+// STEP_W from the last accepted plateau (the baseline) in two frames in a row, both on the same side of it. The step
+// keeps the time of its first frame and goes to the level of the second, which becomes the baseline; for
+// STEP_QUIET_MS after it no new step starts. Watts are rounded and bounded to 16 bits before they are compared. An
+// untrusted or non-finite frame, a frame gap above FRAME_GAP_MS, a relay edge and a calibration change re-seed the
+// baseline from the next frame, so no step spans them; after a relay edge the first trusted frame does not become the
+// baseline. Observation only: no alert, no flash write, no control input.
+constexpr int STEP_W = 25;
+constexpr uint64_t STEP_QUIET_MS = 10000;
+// A meter frame integrates over its poll (2 s), so the first one after a relay edge covers time before the edge and
+// can show a partial level, whatever its time after the edge (poll jitter or a gap does not make it whole); the
+// first trusted frame after the edge is skipped, the next one seeds. Only a relay edge skips a frame: an untrusted
+// frame, a gap or a calibration change does not switch the load at that moment (the gains act on every frame
+// published after a change), so the next frame is a whole reading.
+struct LoadStep {
+  uint64_t ms;  // first frame of the step, ms since boot
+  int16_t from_w, to_w;
+  uint32_t seq;  // 1, 2, ... since boot
+};
+inline int16_t step_watts(float w) {
+  if (w >= 32767.0f) return 32767;
+  if (w <= -32768.0f) return -32768;
+  return (int16_t) std::lround(w);
+}
+struct StepLog {
+  static constexpr int N = 4;
+  LoadStep ring[N]{};
+  uint64_t last_ms{}, candidate_ms{}, quiet_until{};
+  uint32_t seq{};
+  int16_t baseline{}, first{};
+  uint8_t head{}, count{};
+  bool ready{}, pending{}, skip{};  // skip: the next trusted frame is the partial one after a relay edge
+  // A relay edge or a calibration change at `ms`: a frame from that time or before it no longer counts.
+  void reseed(uint64_t ms) {
+    this->ready = this->pending = false;
+    this->quiet_until = 0;
+    if (ms > this->last_ms) this->last_ms = ms;
+  }
+  // A relay edge at `ms`: a re-seed whose plateau also skips the first trusted frame after it.
+  void edge(uint64_t ms) {
+    this->reseed(ms);
+    this->skip = true;
+  }
+  // One meter frame; true when it accepts a step. The same poll fed again is not a second frame.
+  bool feed(uint64_t ms, float w, bool trusted) {
+    if (ms <= this->last_ms) return false;
+    bool gap = ms - this->last_ms > FRAME_GAP_MS;
+    this->last_ms = ms;
+    if (!trusted || !std::isfinite(w)) {
+      this->reseed(ms);
+      return false;
+    }
+    int16_t x = step_watts(w);
+    if (!this->ready || gap) {
+      this->reseed(ms);
+      if (this->skip) {
+        this->skip = false;
+        return false;
+      }
+      this->baseline = x;
+      this->ready = true;
+      return false;
+    }
+    if (ms < this->quiet_until) return false;
+    int d = (int) x - (int) this->baseline;
+    if (d < STEP_W && d > -STEP_W) {
+      this->pending = false;
+      return false;
+    }
+    if (!this->pending || (d > 0) != (this->first > this->baseline)) {
+      this->pending = true;  // the first frame beyond, or beyond on the other side: a new candidate
+      this->candidate_ms = ms;
+      this->first = x;
+      return false;
+    }
+    this->ring[this->head] = LoadStep{this->candidate_ms, this->baseline, x, ++this->seq};
+    this->head = (uint8_t) ((this->head + 1) % N);
+    if (this->count < N) this->count++;
+    this->baseline = x;
+    this->pending = false;
+    this->quiet_until = ms + STEP_QUIET_MS;
+    return true;
+  }
+  // Step k, oldest first (k < count).
+  const LoadStep &at(int k) const { return this->ring[(this->head + N - this->count + k) % N]; }
+};
+
+// Energy of the last 3 completed minutes (RAM only, since boot; shown in the power history). Fed with the pulse delta
+// of every energy acquisition, the one the accounting adds (after the calibration scale), and the same timestamp;
+// each delta goes whole to the UTC minute of its acquisition, so the delta across a minute boundary (normally one
+// 2 s frame) is not split: the attribution at the boundary is approximate. Keys are UTC minutes (epoch / 60), so the
+// autumn DST fold repeats none. One open minute and up to 3 closed ones; an acquisition in a later minute closes the
+// open one, and closed minutes more than 3 before the new open one are dropped. A minute without an acquisition is
+// absent, never zero; one with acquisitions and no pulses is 0. Partial: the first minute after a boot or a clear; a
+// minute with an undated delta (no valid time: skipped here, like the unpriced energy of the accounting), and the
+// next minute when the undated delta was the last one before it opened; a minute with an acquisition gap above
+// FRAME_GAP_MS or a forward clock step in it, and when the gap or step crosses minutes, the minute left and the one
+// entered. A step back of the clock (the minute goes back, the clock moved more than MINUTE_STEP_S less than the
+// monotonic time, or `back`: the clock state of the schedules is "stepped back", which leaves the accounting's delta
+// undated) and a calibration change clear the log. The last clear that dropped minutes is kept with its reason and
+// exactly the minutes it dropped (the ones with entries: the open one, also for a step back the one before the step,
+// and the closed ones up to 3 before it), so a minute of a meter gap, one before the boot or one the clock steps back
+// to is not among them. Observation only: no replay into the totals, no flash write.
+constexpr int64_t MINUTE_STEP_S = 2;  // tolerance of the 1 s timestamp against the monotonic time
+struct Minute {
+  int64_t utc_minute;  // epoch / 60
+  uint32_t pulses;
+  bool partial;
+};
+// The accounting's pulse to energy conversion (Accounting::kwh_total), in Wh.
+inline double minute_wh(uint32_t pulses) { return (double) pulses / PULSES_PER_KWH * 1000.0; }
+enum class MinuteClear : uint8_t { NONE, CALIBRATION, CLOCK };
+struct MinuteLog {
+  static constexpr int N = 3;  // closed minutes kept; ring[head] is the open one
+  Minute ring[N + 1]{};
+  uint64_t last_ms{};    // last dated acquisition, ms since boot
+  int64_t last_epoch{};  // and its timestamp
+  int64_t clear_minute{};  // the last clear that dropped minutes: the newest one it dropped (the open one)
+  MinuteClear clear_why{};  // and its reason (NONE: none since boot)
+  uint8_t clear_mask{};     // the dropped minutes back from clear_minute: bit k is k minutes before (bit 0 always)
+  uint8_t head{}, count{};
+  bool open{}, undated{};  // undated: a delta without a valid time since the last dated one
+  // A clear of an empty log drops nothing and keeps the record of the last one.
+  void clear(MinuteClear why) {
+    if (this->open) {
+      int64_t m = this->ring[this->head].utc_minute;
+      uint8_t mask = 1;
+      for (int k = 0; k < this->count; k++) {
+        int64_t back = m - this->at(k).utc_minute;  // 1 .. N: older closed minutes are dropped when one opens
+        if (back >= 1 && back <= N) mask |= (uint8_t) (1u << back);
+      }
+      this->clear_minute = m;
+      this->clear_mask = mask;
+      this->clear_why = why;
+    }
+    this->count = 0;
+    this->open = this->undated = false;
+  }
+  void start_(int64_t m, bool partial) {
+    this->ring[this->head] = Minute{m, 0, partial};
+    this->open = true;
+  }
+  void feed(uint64_t ms, int64_t epoch, bool dated, bool back, uint32_t d) {
+    if (back) this->clear(MinuteClear::CLOCK);
+    if (!dated) {
+      if (this->open) this->ring[this->head].partial = true;
+      this->undated = true;
+      return;
+    }
+    int64_t m = epoch >= 0 ? epoch / 60 : -((59 - epoch) / 60);
+    int64_t de = epoch - this->last_epoch, dm = (int64_t) ((ms - this->last_ms) / 1000);
+    Minute &o = this->ring[this->head];
+    if (this->open && (m < o.utc_minute || de < dm - MINUTE_STEP_S)) this->clear(MinuteClear::CLOCK);
+    if (!this->open) {
+      this->start_(m, true);
+    } else {
+      bool suspect = ms - this->last_ms > FRAME_GAP_MS || de > dm + MINUTE_STEP_S;
+      if (suspect) o.partial = true;
+      if (m != o.utc_minute) {
+        this->head = (uint8_t) ((this->head + 1) % (N + 1));
+        if (this->count < N) this->count++;
+        while (this->count > 0 && this->at(this->count - 1).utc_minute < m - N) this->count--;
+        this->start_(m, suspect || this->undated);
+      }
+    }
+    this->ring[this->head].pulses += d;
+    this->undated = false;
+    this->last_ms = ms;
+    this->last_epoch = epoch;
+  }
+  // Closed minute k, newest first (k < count).
+  const Minute &at(int k) const { return this->ring[(this->head + N - k) % (N + 1)]; }
+};
+
 // ---------------------------------------------------------------------------------------------------------------
 // Schedules. Local time comes through an injected converter (device: ESPTime, host: libc with TZ set).
 struct LocalTime {
@@ -2058,12 +2253,12 @@ inline bool ev_before(const Event &a, const Event &b) {
   return ma < mb || (ma == mb && !a.on && b.on);
 }
 
-// Of the events after the high-water minute and up to now, the latest; a tie goes to OFF.
-inline Pick latest_due(const Event *ev, int n, int64_t hw_min, int64_t now_min) {
+// Of the events after the high-water minute and up to now, the latest; a tie goes to OFF. With off_only, the latest OFF.
+inline Pick latest_due(const Event *ev, int n, int64_t hw_min, int64_t now_min, bool off_only = false) {
   Pick p{false, {0, 0, false}};
   for (int k = 0; k < n; k++) {
     int64_t m = ev_min(ev[k]);
-    if (m <= hw_min || m > now_min) continue;
+    if (m <= hw_min || m > now_min || (off_only && ev[k].on)) continue;
     int64_t pm = ev_min(p.ev);
     if (!p.any || m > pm || (m == pm && !ev[k].on && p.ev.on)) {
       p.any = true;
@@ -2093,7 +2288,9 @@ inline Pick next_event(const Event *ev, int n, int64_t now) { return next_event_
 
 // One arbiter for all slots. Event identity = (effective minute, direction, slot); one saved high-water minute: only
 // events after it and up to now are due. The high-water minute is saved when it consumed an event, at first use and
-// when the settings change (so a change acts on nothing at once). On the first valid time of a boot, on a resume
+// when the settings change (so a change acts on nothing at once; the boot gives the set the scheduler had adopted
+// from the saved record, so a set applied before the first valid time, also before a restart, is a change then). On
+// the first valid time of a boot, on a resume
 // after the clock was not valid or stepped back, and after a forward step of more than 5 minutes, missed ONs are
 // skipped (no catch-up) and only a missed OFF is carried out.
 constexpr int64_t SCHED_JUMP_MIN = 5;
@@ -2105,6 +2302,10 @@ struct Scheduler {
   bool synced{false};
   int64_t last_min{0};
   ClockState clock{ClockState::NOT_SYNCED};
+  // The cause of the resume of the last valid step (the log of a SKIPPED): the first valid time of the boot, the clock
+  // back after it was not valid or stepped back, or a forward step of more than SCHED_JUMP_MIN.
+  enum Resume : uint8_t { NO_RESUME, BOOT, CLOCK_BACK, JUMP };
+  Resume resume_cause{NO_RESUME};
 
   enum Result : uint8_t { NONE, ACT, SKIPPED };
 
@@ -2119,8 +2320,11 @@ struct Scheduler {
       this->clock = ClockState::STEPPED_BACK;
       return NONE;
     }
-    bool resume = !this->synced || this->clock != ClockState::SYNCED ||
-                  (this->last_min > 0 && now_min - this->last_min > SCHED_JUMP_MIN);
+    this->resume_cause = !this->synced                          ? BOOT
+                         : this->clock != ClockState::SYNCED      ? CLOCK_BACK
+                         : (this->last_min > 0 && now_min - this->last_min > SCHED_JUMP_MIN) ? JUMP
+                                                                  : NO_RESUME;
+    bool resume = this->resume_cause != NO_RESUME;
     this->clock = ClockState::SYNCED;
     this->synced = true;
     this->last_min = now_min;
@@ -2139,6 +2343,11 @@ struct Scheduler {
       return NONE;
     }
     pick = latest_due(ev, n, this->hw_min, now_min);
+    // On a resume the missed ONs are skipped, so the latest missed OFF of the window still acts.
+    if (resume && !user_acted && pick.any && pick.ev.on) {
+      Pick stop = latest_due(ev, n, this->hw_min, now_min, true);
+      if (stop.any) pick = stop;
+    }
     this->hw_min = now_min;
     if (!pick.any) return NONE;
     this->hw_dirty = true;
@@ -2205,11 +2414,26 @@ inline bool sched_cfg_valid(const SchedCfg &c, const char **why) {
 inline uint32_t sched_cfg_hash(const SchedCfg &c) { return fnv32(&c, offsetof(SchedCfg, check)); }
 
 constexpr uint32_t SCHED_VERSION = 1;
+// cfg: the applied set the scheduler had adopted (its hash | 1); 0 in an older record, which did not say it.
 struct SchedRecord {
   uint32_t version;
-  uint32_t reserved;
+  uint32_t cfg;
   int64_t hw_min;
 };
+inline SchedRecord sched_record(const Scheduler &s) { return {SCHED_VERSION, s.cfg | 1u, s.hw_min}; }
+// Boot: the scheduler takes the high-water minute and the set it had adopted, so an applied set in flash that differs
+// from it (applied before the first valid time and a restart, a record write lost after the apply, a failed save of
+// the set) is a change at the first valid time. An older record: the set in flash is adopted and the record rewritten.
+inline void sched_restore(Scheduler &s, const SchedRecord &r, uint32_t applied_hash) {
+  s.hw_min = r.hw_min;
+  s.cfg_known = true;
+  if (r.cfg == 0) {
+    s.cfg = applied_hash;
+    s.hw_dirty = true;
+  } else {
+    s.cfg = r.cfg == (applied_hash | 1u) ? applied_hash : r.cfg;
+  }
+}
 
 // Migration: the high-water minute is the latest event the old slot globals had acted on (minute * 2 + direction).
 inline int64_t migrate_hw(const int *old_last, int n) {
@@ -2766,6 +2990,8 @@ inline uint32_t nvs_blob_entries(uint32_t bytes, uint32_t total_entries) {
   if (pages < 1) pages = 1;
   return 1 + data + (data < pages ? (data ? data : 1) : pages);
 }
+// NVS entries a string of `bytes` (with its terminator) takes: one header and the 32-byte data entries.
+inline uint32_t nvs_str_entries(uint32_t bytes) { return 1 + (bytes + 31) / 32; }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Runtime calibration. One gain per signal (voltage, current, power; the energy pulses use the power gain)
@@ -3101,8 +3327,8 @@ inline Health health_step(HealthState &st, const Bucket *days, int n, bool enabl
 
 // ---------------------------------------------------------------------------------------------------------------
 // Expected load absent, learned: the minimum draw of each run that had the load (after the start-up grace and
-// at least the delay long) is learned; the last 5 are kept. The alert threshold is the larger of the set threshold
-// and half the median learned minimum. Silent until 3 runs are learned.
+// at least the delay long) is learned; the last 5 are kept. From 3 learned runs on, the alert threshold is the larger
+// of the set threshold and half the median learned minimum; before that the set threshold alone (load_alarm_threshold).
 constexpr uint32_t LEARN_VERSION = 1;
 constexpr uint32_t LEARN_RUNS = 3;
 struct LoadLearn {
@@ -3141,13 +3367,17 @@ inline void learn_add(LoadLearn &l, float w) {
   l.n++;
   l.check = learn_check(l);
 }
-// NaN = still learning (no alert).
+// NaN = still learning (load_alarm_threshold takes the set threshold then).
 inline float learned_threshold(float set_thr, const LoadLearn &l) {
   if (l.n < LEARN_RUNS) return NAN;
   float m = learn_median(l);
   float half = std::isfinite(m) ? 0.5f * m : 0.0f;
   float t = std::isfinite(set_thr) ? set_thr : 0.0f;
   return t > half ? t : half;
+}
+// The threshold of the alert now: the set one while fewer than 3 runs are learned, then the learned one.
+inline float load_alarm_threshold(float set_thr, const LoadLearn &l) {
+  return l.n < LEARN_RUNS ? set_thr : learned_threshold(set_thr, l);
 }
 // Minimum draw of the current run (fresh frames after the grace); learned at the end of a run with the load, and
 // every 6 h of a long run (a continuous load whose relay never opens).
@@ -3184,32 +3414,49 @@ struct RunMin {
     float a = std::fabs(w);
     if (!std::isfinite(this->min_w) || a < this->min_w) this->min_w = a;
   }
-  bool usable_(float set_thr, uint64_t now) const {
+  // thr: the alert threshold in effect (load_alarm_threshold): a minimum below it is an absent load, also when it
+  // ended before the alert fired, and is not learned.
+  bool usable_(float thr, uint64_t now) const {
     return !this->alerted && !this->broken && std::isfinite(this->min_w) && this->first != 0 &&
            this->first - this->start <= 60000 + RUN_GAP_MS && now - this->last <= RUN_GAP_MS &&
-           this->min_w >= (std::isfinite(set_thr) ? set_thr : 0.0f) && this->min_w > 0.5f;
+           this->min_w >= (std::isfinite(thr) ? thr : 0.0f) && this->min_w > 0.5f;
   }
-  // During a run: after each 6 h segment its minimum is learned and a new segment starts.
+  // During a run: after each 6 h segment its minimum is learned (when not below the alert threshold in effect) and a
+  // new segment starts. An expected load alert
+  // keeps every segment in which it is active out of learning (the alert itself is not repeated: LoadAbsent arms
+  // again only when the load is back).
   bool segment(uint64_t now, float set_thr, LoadLearn &l) {
     if (!this->active || now - this->start < 60000 + LEARN_SEGMENT_MS) return false;
-    bool ok = this->usable_(set_thr, now);
+    bool ok = this->usable_(load_alarm_threshold(set_thr, l), now);
     if (ok) learn_add(l, this->min_w);
     this->min_w = NAN;
     this->start = now - 60000;  // the next segment needs no new grace
     this->first = 0;
     this->broken = false;
+    this->alerted = false;
     return ok;
   }
-  // Relay off: a run of at least grace + delay with the load present the whole time is learned.
+  // Relay off: a run of at least grace + delay with the load present the whole time (never below the alert
+  // threshold in effect) is learned.
   bool end(uint64_t now, uint32_t delay_ms, float set_thr, LoadLearn &l) {
     if (!this->active) return false;
     this->active = false;
-    bool ok = now - this->start >= 60000 + (uint64_t) delay_ms && this->usable_(set_thr, now);
+    bool ok = now - this->start >= 60000 + (uint64_t) delay_ms &&
+              this->usable_(load_alarm_threshold(set_thr, l), now);
     if (ok) learn_add(l, this->min_w);
     return ok;
   }
   // Learning switched off, a relearn or a calibration change during the run: the run is not learned.
   void drop() { this->broken = true; }
+  // A run kept on through the upload restart, from the boot (on_since): it started before the boot, so neither its
+  // end nor its first segment is learned (broken until the first segment end; frame() keeps it while active). A
+  // later full segment is learned as usual.
+  void start_kept(uint64_t on_since) {
+    *this = RunMin{};
+    this->active = true;
+    this->start = on_since;
+    this->broken = true;
+  }
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3439,9 +3686,10 @@ struct NetGuard {
       this->upstream_alerted = this->modem_alerted = false;
       this->fail_since = 0;
       this->fail_rounds = 0;
-      if (!this->healthy) {
+      if (!this->healthy) {  // a new healthy period: probe replies of the previous one are no evidence for it
         this->healthy = true;
         this->healthy_since = now;
+        this->p1_seen = this->p2_seen = false;
       }
       this->p1_seen = this->p1_seen || r.p1_ok;
       this->p2_seen = this->p2_seen || r.p2_ok;

@@ -30,16 +30,18 @@ inline plogic::Ctx ctx() {
 }
 
 // After every decision. Each relay edge starts a new run for the run detectors: standby, appliance done and
-// load absent begin again, and a frame from before the edge never counts for the new run. The receipt of the last
-// run follows the relay (it only observes; the OFF decision is the last one noted).
+// load absent begin again, the load step log re-seeds, and a frame from before the edge never counts for the new run. The receipt of the last
+// run follows the relay (it only observes; the OFF decision is the last one noted) and gives the previous state of the
+// edge: the boot seeds it when the relay was kept on through the upload restart.
 inline void after_() {
   auto &p = P();
-  static bool was_on = false;
+  const bool was_on = p.receipt.running;
   p.receipt.observe(p.ctrl.cmd, now_ms(), p.acct, p.ctrl.last.src, p.ctrl.last.seq);
   if (p.ctrl.cmd != was_on) {
     p.standby = plogic::Standby{};
     p.done = plogic::DoneDetector{};
     p.labs = plogic::LoadAbsent{};
+    hist_ns::step_reseed(true);
   }
   if (p.ctrl.cmd && !was_on) {
     p.on_since = now_ms();
@@ -55,7 +57,6 @@ inline void after_() {
     p.learn_pref.save(&p.learn);
     ESP_LOGI(PX_TAG, "expected load: run minimum %.1f W learned (%u runs)", p.run_min.min_w, (unsigned) p.learn.n);
   }
-  was_on = p.ctrl.cmd;
   publish_relay_();
   log_last_();
   if (p.ctrl.take_wear_alert(p.io)) {

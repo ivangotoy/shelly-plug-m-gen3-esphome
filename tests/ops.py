@@ -75,6 +75,80 @@ chmod 700 "$2"
         expect("clear_"+kind,client.noise_encryption_set_key.await_count==int(kind=="clean")
                and "unit key cleared" not in log.getvalue()
                and (kind!="clean" or "clear request accepted" in log.getvalue()))
+    # --repair-credentials: by itself only (any other provisioning flag is refused before a session); the unit's MAC
+    # first, then only the plug's repair_credentials action, whose answer is printed; no setter, no apply_unit.
+    for kind,answer in (("done",(True,"")),("nothing",(False,"nothing to repair")),("refused",(False,"the relay is on")),
+                        ("mac",(True,"")),("no_apply",None),("force",None),("enroll",None),("clear",None)):
+        client=AsyncMock()
+        client.device_info.return_value=types.SimpleNamespace(mac_address="bb" if kind=="mac" else "aa")
+        client.list_entities_services.return_value=([],[types.SimpleNamespace(name=n) for n in
+                                                         ("set_web_login","apply_unit","repair_credentials")])
+        if answer: client.execute_service.return_value=types.SimpleNamespace(success=answer[0],error_message=answer[1])
+        extra={"no_apply":["--no-apply"],"force":["--force"],"enroll":["--enroll"],"clear":["--clear-key"]}.get(kind,[])
+        keyed=AsyncMock(return_value=client)
+        log=io.StringIO(); code=0
+        with patch.dict(p["main"].__globals__,load_unit=lambda _:{"mac":"aa","name":"u"},keyed=keyed), \
+             patch.object(sys,"argv",["p","--unit","f","--host","h","--repair-credentials",*extra]), \
+             contextlib.redirect_stdout(log),contextlib.redirect_stderr(io.StringIO()):
+            try: asyncio.run(p["main"]())
+            except SystemExit as e: code=e.code or 0
+        out=log.getvalue()
+        sent=[c.args[0].name for c in client.execute_service.await_args_list]
+        if kind=="done": ok=code==0 and sent==["repair_credentials"] and "repair_credentials: credentials rewritten" in out
+        elif kind=="nothing": ok=code==0 and sent==["repair_credentials"] and "repair_credentials: nothing to repair" in out
+        elif kind=="refused": ok=code==1 and sent==["repair_credentials"] and "the relay is on" in out
+        elif kind=="mac": ok=code==1 and sent==[] and client.disconnect.await_count==1
+        else: ok=code!=0 and keyed.await_count==0 and sent==[]
+        expect("repair_credentials_flag_"+kind,ok)
+    # --enroll: the keyless session sends the unit key as given (the plug base64-decodes it) and ends with it (the plug closes it with the provisioning window); every
+    # action and apply_unit go over a new session with the unit key, and the restart is read over another new session
+    # with the unit key. A client is never used after it is disconnected; the fake clock moves only in sleep.
+    sessions=[]; clock=[0.0]; applied=[]
+    class Client:
+        def __init__(self,key): self.key,self.open,self.calls=key,True,[]
+        def _use(self,what):
+            if not self.open: raise ConnectionError(what+" on a closed session")
+            self.calls.append(what)
+        async def device_info(self):
+            self._use("device_info")
+            return types.SimpleNamespace(mac_address="aa:bb:cc:dd:ee:ff",api_encryption_provisionable=True)
+        async def noise_encryption_set_key(self,key): self._use("set_key"); self.set_to=key; return True
+        async def list_entities_services(self):
+            self._use("list")
+            return [],[types.SimpleNamespace(name=n) for n,_ in p["ACTIONS"]+(("apply_unit",{}),)]
+        async def execute_service(self,svc,data,return_response=True):
+            self._use(svc.name)
+            if svc.name=="apply_unit": applied.append(1)
+            return types.SimpleNamespace(success=True)
+        async def disconnect(self): self.open=False
+    async def fconnect(h,port,key,name,timeout=20):
+        if any(c.open for c in sessions): raise AssertionError("a session is still open")
+        sessions.append(Client(key)); return sessions[-1]
+    async def fstates(cli,names,wait=15):
+        cli._use("states")
+        return {"Commissioned":bool(applied),"Unit ID":"u" if applied else "","Uptime":1.0 if applied else 1000.0,
+                "Relay":False}
+    async def fsleep(t): clock[0]+=t
+    log=io.StringIO()
+    with patch.dict(p["main"].__globals__,load_unit=lambda _:dict(unit),connect=fconnect,states=fstates,
+                    time=types.SimpleNamespace(monotonic=lambda:clock[0])), \
+         patch.object(p["main"].__globals__["asyncio"],"sleep",fsleep), \
+         patch.object(sys,"argv",["p","--unit","f","--host","h","--enroll"]),contextlib.redirect_stdout(log):
+        try: asyncio.run(p["main"]()); err=None
+        except (SystemExit,Exception) as e: err=e
+    keys=[c.key for c in sessions]
+    expect("provision reconnects with the unit key after the first key and after apply",
+           err is None and keys==[mod.ZERO_NOISE_PSK,unit["api_key"],unit["api_key"]]
+           and sessions[0].calls==["device_info","set_key"] and sessions[0].set_to==unit["api_key"].encode()
+           and "apply_unit" in sessions[1].calls
+           and "set_key" not in sessions[1].calls+sessions[2].calls
+           and sessions[2].calls==["device_info","states"] and not any(c.open for c in sessions)
+           and "unit u commissioned (new boot" in log.getvalue())
+    # The answer of apply_unit only requests the restart (the plug cancels it when maintenance no longer holds 1 s
+    # later or the update check record cannot be saved); the new boot read afterwards is the proof.
+    expect("provision reports the apply as a requested restart",
+           "apply_unit accepted: restart requested (the plug restarts in 1 s if maintenance still holds)"
+           in log.getvalue() and "the plug restarts\n" not in log.getvalue())
     login=root/"login"
     login.write_text("demo:fixture\n")
     with patch.dict(os.environ,LOGIN_FILE=str(login),PLUG_URL="http://example.invalid"):
@@ -93,6 +167,9 @@ chmod 700 "$2"
     h.wfile=io.BytesIO()
     with patch.dict(H.relay.__globals__,ask=upstream): h.relay()
     expect("adapter blocks off",not seen)
+# The CI workflow this check reads is private and not in this copy: the check is skipped with its reason, run.sh
+# shows the SKIP line and counts it neither as passed nor as failed.
+print("SKIP transfer receipt gate: the CI workflow it reads is not in this tree (private CI workflow)")
 expect("no process scan",all("pgrep -x ssh" not in Path("scripts/"+n+".sh").read_text()
                               for n in ["upload","verify"]))
 # monitoring_check.py: an internal entity has no series (the metrics handler leaves it out), so a selector of it is

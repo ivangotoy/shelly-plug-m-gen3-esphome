@@ -29,8 +29,9 @@ namespace ssh_console {
 static const char *const TAG = "ssh_console";
 
 static const uint16_t SSH_PORT = 22;
-// libssh peaks at about 4.7 KB of stack during key exchange; the console adds a 1.5 KB task list buffer.
-static const size_t SSH_TASK_STACK_SIZE = 12288;
+// Observed low-water mark 84 B at 12288 B under SSH use; 14336 leaves about 2 KB. Recheck the ssh_console stack after
+// any libssh or console change.
+static const size_t SSH_TASK_STACK_SIZE = 14336;
 // Same priority as ESPHome's loopTask: the task only ever blocks on sockets, so it never starves the main loop.
 static const UBaseType_t SSH_TASK_PRIORITY = 1;
 static const uint32_t AUTH_TIMEOUT_MS = 30000;
@@ -100,37 +101,50 @@ void SSHConsole::loop() {
     this->restart_due_ = false;
     this->restart_request_(true);
   }
-  // Console commands, in the main loop.
-  bool handled = false;
-  if (this->restart_requested_.exchange(false)) {
-    const char *why = this->restart_request_ ? this->restart_request_(false) : "not available";
+  // Console commands, in the main loop, each answered through its own request only; a console that gave up
+  // waiting is never waited for.
+  if (this->claim_(this->restart_phase_)) {
+    const char *why = this->restart_due_       ? ALREADY_SCHEDULED
+                      : this->restart_request_ ? this->restart_request_(false)
+                                               : "not available";
     this->restart_why_.store(why);
     if (why == nullptr) {
       this->restart_due_ = true;
       this->restart_at_ = millis();
     }
-    handled = true;
+    this->answered_(this->restart_phase_);
   }
-  if (this->relay_stop_.exchange(0) != 0) {
-    this->relay_start_.store(0);
-    if (this->relay_request_) this->relay_ok_.store(this->relay_request_(0, 0));
-    handled = true;
-  } else if (uint8_t s = this->relay_start_.exchange(0)) {
+  // A stop first; a start is never posted while a stop is with the loop (cmd_relay refuses it).
+  bool ok = false;
+  bool stop = this->claim_(this->relay_stop_.phase);
+  bool start = !stop && this->claim_(this->relay_start_.phase);
+  if (stop) {
+    ok = this->relay_request_ && this->relay_request_(0, 0);
+  } else if (start) {
     // The age lets the controller refuse a start older than the last OFF (a stop always wins).
-    if (this->relay_request_) {
-      this->relay_ok_.store(this->relay_request_(s == 2 ? 2 : 1, millis() - this->relay_start_ms_.load()));
-    }
-    handled = true;
+    ok = this->relay_request_ && this->relay_request_(this->relay_start_.cmd.load() == 2 ? 2 : 1,
+                                                      millis() - this->relay_start_ms_.load());
   }
-  if (uint8_t l = this->led_cmd_.exchange(0)) {
+  bool led = this->claim_(this->led_req_.phase);
+  if (led) {
+    uint8_t l = this->led_req_.cmd.load();
     bool on = l == 3 ? !this->led_->remote_values.is_on() : l == 2;
     this->led_->make_call().set_state(on).perform();
-    handled = true;
   }
-  if (handled) {
+  if (stop || start || led) {
     this->status_ms_ = 0;  // a new snapshot now
     this->snapshot_();
-    this->done_.fetch_add(1);
+  }
+  if (stop || start) {
+    Request &r = stop ? this->relay_stop_ : this->relay_start_;
+    r.ok.store(ok);
+    r.on.store(this->relay_on_.load());
+    this->answered_(r.phase);
+  }
+  if (led) {
+    this->led_req_.ok.store(true);
+    this->led_req_.on.store(this->led_on_.load());
+    this->answered_(this->led_req_.phase);
   }
   if (millis() - this->status_ms_ >= 1000) this->snapshot_();
 }
@@ -158,7 +172,7 @@ void SSHConsole::snapshot_() {
   add("current:   %.3f A\r\n", this->current_->state);
   add("power:     %.1f W\r\n", this->power_->state);
   add("temp:      %.1f C\r\n", this->ntc_->state);
-  add("uptime:    %u s\r\n", static_cast<unsigned>(millis() / 1000));
+  add("uptime:    %llu s\r\n", static_cast<unsigned long long>(millis_64() / 1000));
   add("free heap: %u bytes\r\n", static_cast<unsigned>(esp_get_free_heap_size()));
 #ifdef USE_TEXT_SENSOR
   for (auto *text : this->status_texts_) {
@@ -171,14 +185,37 @@ void SSHConsole::snapshot_() {
   memcpy(this->status_buf_, buf, len + 1);
 }
 
-// Waits up to 2 s for the main loop to handle the command given after done_ was before.
-bool SSHConsole::wait_done_(uint32_t before) {
+// Main loop: takes a posted request (POSTED to CLAIMED) or one the console left (LEFT to DETACHED).
+bool SSHConsole::claim_(std::atomic<Phase> &phase) {
+  Phase p = phase.load();
+  return (p == Phase::PHASE_POSTED && phase.compare_exchange_strong(p, Phase::PHASE_CLAIMED)) ||
+         (p == Phase::PHASE_LEFT && phase.compare_exchange_strong(p, Phase::PHASE_DETACHED));
+}
+
+// Main loop, the answer stored: the console reads it (CLAIMED to ANSWERED); a detached request is freed.
+void SSHConsole::answered_(std::atomic<Phase> &phase) {
+  Phase claimed = Phase::PHASE_CLAIMED;
+  if (!phase.compare_exchange_strong(claimed, Phase::PHASE_ANSWERED)) phase.store(Phase::PHASE_IDLE);
+}
+
+// Console: waits up to 2 s for the loop's answer to the posted request. ANSWERED: the caller reads the answer and
+// frees the request (IDLE). Not taken: withdrawn (withdraw, never done later) or left to be done (LEFT). Taken but not
+// answered: left to the loop, outcome unknown. Every turn of the wait ends in the task delay.
+SSHConsole::Wait SSHConsole::await_(std::atomic<Phase> &phase, bool withdraw) {
   uint32_t start = millis();
-  while (this->done_.load() == before) {
-    if (millis() - start > 2000) return false;
+  while (phase.load() != Phase::PHASE_ANSWERED) {
+    if (millis() - start > 2000) {
+      Phase posted = Phase::PHASE_POSTED;
+      if (phase.compare_exchange_strong(posted, withdraw ? Phase::PHASE_IDLE : Phase::PHASE_LEFT)) {
+        return withdraw ? Wait::WAIT_WITHDRAWN : Wait::WAIT_LEFT;
+      }
+      Phase claimed = Phase::PHASE_CLAIMED;
+      if (phase.compare_exchange_strong(claimed, Phase::PHASE_DETACHED)) return Wait::WAIT_UNKNOWN;
+      // answered just now: read after the delay
+    }
     vTaskDelay(pdMS_TO_TICKS(20));
   }
-  return true;
+  return Wait::WAIT_ANSWERED;
 }
 
 void SSHConsole::dump_config() {
@@ -430,6 +467,22 @@ bool SSHConsole::load_or_make_host_key_() {
   bool ok = ssh_pki_generate_key(SSH_KEYTYPE_ED25519, nullptr, &key) == SSH_OK &&
             ssh_pki_export_privkey_base64(key, nullptr, nullptr, nullptr, &b64) == SSH_OK && b64 != nullptr;
   if (ok) {
+    // Written only with room for it above the reserve of the control records, as a provisioned value (prov_write_ in
+    // plug_ext.h): plogic::NVS_FREE_RESERVE (32) plus plogic::nvs_str_entries(len + 1) = 1 + (len + 1 + 31) / 32, a
+    // header and one entry per 32 bytes with the terminator. The numbers are kept identical here: the component does
+    // not include plug_logic.h. Without room or without a count nothing is written and SSH stays off.
+    static constexpr size_t NVS_FREE_RESERVE = 32;
+    size_t need = NVS_FREE_RESERVE + 1 + (strlen(b64) + 1 + 31) / 32;
+    nvs_stats_t st;
+    const char *room = nvs_get_stats(nullptr, &st) != ESP_OK ? "NVS room not known"
+                       : st.available_entries < need        ? "not enough NVS room"
+                                                            : nullptr;
+    if (room != nullptr) {
+      ESP_LOGE(TAG, "new host key not saved (%s): SSH stays off", room);
+      ok = false;
+    }
+  }
+  if (ok) {
     ok = nvs_set_str(h, "host_key", b64) == ESP_OK && nvs_commit(h) == ESP_OK;
     if (ok) {
       this->host_key_ = b64;
@@ -618,36 +671,58 @@ int SSHConsole::cmd_status(void *context, int argc, char **argv) {
   return 0;
 }
 
-// The command goes to the main loop, which decides and switches; the answer is the state after it.
+// The command goes to the main loop, which decides and switches; the answer is the loop's answer to this
+// command (the state after it, refused or not).
 int SSHConsole::cmd_relay(void *context, int argc, char **argv) {
   auto *console = static_cast<SSHConsole *>(context);
   const char *a = argc >= 2 ? argv[1] : "";
-  uint32_t before = console->done_.load();
-  if (strcmp(a, "off") == 0) {
-    console->relay_start_.store(0);
-    console->relay_stop_.store(1);
-  } else if (strcmp(a, "on") == 0 || strcmp(a, "toggle") == 0) {
-    if (console->relay_stop_.load() != 0) {
-      console->write_("refused: an OFF is still waiting\r\n");
-      return 1;
-    }
-    console->relay_start_ms_.store(millis());
-    console->relay_start_.store(strcmp(a, "on") == 0 ? 1 : 2);
-  } else {
+  bool off = strcmp(a, "off") == 0;
+  if (!off && strcmp(a, "on") != 0 && strcmp(a, "toggle") != 0) {
     console->write_("usage: relay on|off|toggle\r\n");
     return 1;
   }
-  if (!console->wait_done_(before)) {
-    // An unclaimed start is withdrawn (never left to run later); an OFF stays and is done by the loop.
-    if (console->relay_start_.exchange(0) != 0) {
-      console->write_("relay: not taken by the main loop in 2 s, start withdrawn\r\n");
-    } else {
-      console->write_("relay: request waiting for the main loop\r\n");
+  Phase idle = Phase::PHASE_IDLE;
+  if (off) {
+    if (!console->relay_stop_.phase.compare_exchange_strong(idle, Phase::PHASE_POSTED)) {
+      console->write_("relay busy: an earlier OFF is still with the main loop\r\n");
+      return 1;
     }
-    return 1;
+  } else {
+    if (console->relay_stop_.phase.load() != Phase::PHASE_IDLE) {
+      console->write_("refused: an OFF is still waiting\r\n");
+      return 1;
+    }
+    if (console->relay_start_.phase.load() != Phase::PHASE_IDLE) {
+      console->write_("relay busy: an earlier start is still with the main loop\r\n");
+      return 1;
+    }
+    console->relay_start_.cmd.store(strcmp(a, "on") == 0 ? 1 : 2);
+    console->relay_start_ms_.store(millis());
+    // The check above keeps the payload of a start still with the loop; the post decides busy, so the wait below is
+    // only ever for this start.
+    if (!console->relay_start_.phase.compare_exchange_strong(idle, Phase::PHASE_POSTED)) {
+      console->write_("relay busy: an earlier start is still with the main loop\r\n");
+      return 1;
+    }
   }
-  console->printf_("relay: %s%s\r\n", console->relay_on_.load() ? "on" : "off",
-                   console->relay_ok_.load() ? "" : " (refused)");
+  Request &r = off ? console->relay_stop_ : console->relay_start_;
+  // An unclaimed start is withdrawn (never left to run later); an OFF stays and is done by the loop.
+  switch (console->await_(r.phase, !off)) {
+    case Wait::WAIT_WITHDRAWN:
+      console->write_("relay: not taken by the main loop in 2 s, start withdrawn\r\n");
+      return 1;
+    case Wait::WAIT_LEFT:
+      console->write_("relay: request waiting for the main loop\r\n");
+      return 1;
+    case Wait::WAIT_UNKNOWN:
+      console->write_("relay: taken by the main loop, no answer in 2 s, outcome unknown\r\n");
+      return 1;
+    case Wait::WAIT_ANSWERED:
+      break;
+  }
+  bool on = r.on.load(), ok = r.ok.load();
+  r.phase.store(Phase::PHASE_IDLE);
+  console->printf_("relay: %s%s\r\n", on ? "on" : "off", ok ? "" : " (refused)");
   return 0;
 }
 
@@ -659,13 +734,29 @@ int SSHConsole::cmd_led(void *context, int argc, char **argv) {
     console->write_("usage: led on|off|toggle\r\n");
     return 1;
   }
-  uint32_t before = console->done_.load();
-  console->led_cmd_.store(cmd);
-  if (!console->wait_done_(before)) {
-    console->write_("led: request waiting for the main loop\r\n");
+  if (console->led_req_.phase.load() != Phase::PHASE_IDLE) {
+    console->write_("led busy: an earlier led request is still with the main loop\r\n");
     return 1;
   }
-  console->printf_("led: %s\r\n", console->led_on_.load() ? "on" : "off");
+  console->led_req_.cmd.store(cmd);
+  Phase idle = Phase::PHASE_IDLE;
+  if (!console->led_req_.phase.compare_exchange_strong(idle, Phase::PHASE_POSTED)) {
+    console->write_("led busy: an earlier led request is still with the main loop\r\n");
+    return 1;
+  }
+  switch (console->await_(console->led_req_.phase, false)) {
+    case Wait::WAIT_LEFT:
+      console->write_("led: request waiting for the main loop\r\n");
+      return 1;
+    case Wait::WAIT_UNKNOWN:
+      console->write_("led: taken by the main loop, no answer in 2 s, outcome unknown\r\n");
+      return 1;
+    default:
+      break;
+  }
+  bool on = console->led_req_.on.load();
+  console->led_req_.phase.store(Phase::PHASE_IDLE);
+  console->printf_("led: %s\r\n", on ? "on" : "off");
   return 0;
 }
 
@@ -676,16 +767,28 @@ int SSHConsole::cmd_heap(void *context, int argc, char **argv) {
   return 0;
 }
 
-// A fixed table of task records, one checked row at a time; busy when there are more tasks.
+// A fixed table of task records, one checked row at a time; busy when there are more tasks. The table
+// points to the names in the task records, so each name is copied while the scheduler is suspended (a task deleted
+// afterwards leaves its record to be reused); the rows are written from the copies once the scheduler runs again.
 int SSHConsole::cmd_tasks(void *context, int argc, char **argv) {
   auto *console = static_cast<SSHConsole *>(context);
   static constexpr UBaseType_t MAX_TASKS = 24;
   TaskStatus_t *st = new (std::nothrow) TaskStatus_t[MAX_TASKS];
-  if (st == nullptr) {
+  char (*names)[configMAX_TASK_NAME_LEN] = new (std::nothrow) char[MAX_TASKS][configMAX_TASK_NAME_LEN];
+  if (st == nullptr || names == nullptr) {
+    delete[] st;
+    delete[] names;
     console->write_("busy: no memory\r\n");
     return 1;
   }
+  vTaskSuspendAll();
   UBaseType_t n = uxTaskGetNumberOfTasks() <= MAX_TASKS ? uxTaskGetSystemState(st, MAX_TASKS, nullptr) : 0;
+  for (UBaseType_t k = 0; k < n; k++) {
+    int j = 0;
+    for (; j < configMAX_TASK_NAME_LEN - 1 && st[k].pcTaskName[j] != '\0'; j++) names[k][j] = st[k].pcTaskName[j];
+    names[k][j] = '\0';
+  }
+  xTaskResumeAll();
   if (n == 0) {
     console->printf_("busy: more than %u tasks\r\n", static_cast<unsigned>(MAX_TASKS));
   } else {
@@ -693,26 +796,42 @@ int SSHConsole::cmd_tasks(void *context, int argc, char **argv) {
     static const char STATES[] = "RRBSDI";
     for (UBaseType_t k = 0; k < n; k++) {
       int s = static_cast<int>(st[k].eCurrentState);
-      console->printf_("%-16.16s %c     %2u   %u\r\n", st[k].pcTaskName, s >= 0 && s < 6 ? STATES[s] : '?',
+      console->printf_("%-16.16s %c     %2u   %u\r\n", names[k], s >= 0 && s < 6 ? STATES[s] : '?',
                        static_cast<unsigned>(st[k].uxCurrentPriority),
                        static_cast<unsigned>(st[k].usStackHighWaterMark));
     }
   }
   delete[] st;
+  delete[] names;
   return 0;
 }
 
+// The answer is the loop's answer to this restart (restart_phase_), read only after the loop gave it.
 int SSHConsole::cmd_restart(void *context, int argc, char **argv) {
   auto *console = static_cast<SSHConsole *>(context);
-  uint32_t before = console->done_.load();
-  console->restart_requested_ = true;
-  if (!console->wait_done_(before)) {
-    // Not taken: withdrawn, never left to restart later.
-    console->restart_requested_ = false;
-    console->write_("restart: not taken by the main loop in 2 s, withdrawn\r\n");
+  Phase idle = Phase::PHASE_IDLE;
+  if (!console->restart_phase_.compare_exchange_strong(idle, Phase::PHASE_POSTED)) {
+    console->write_("restart busy: an earlier restart request is still with the main loop\r\n");
     return 1;
   }
+  // Not taken: withdrawn, never left to restart later. Taken but not answered: left to the loop, which may still
+  // restart.
+  switch (console->await_(console->restart_phase_, true)) {
+    case Wait::WAIT_WITHDRAWN:
+      console->write_("restart: not taken by the main loop in 2 s, withdrawn\r\n");
+      return 1;
+    case Wait::WAIT_UNKNOWN:
+      console->write_("restart: taken by the main loop, no answer in 2 s, outcome unknown (may still restart)\r\n");
+      return 1;
+    default:
+      break;
+  }
   const char *why = console->restart_why_.load();
+  console->restart_phase_.store(Phase::PHASE_IDLE);
+  if (why == ALREADY_SCHEDULED) {
+    console->write_("restart: already scheduled\r\n");
+    return 0;
+  }
   if (why != nullptr) {
     console->printf_("restart refused: %s\r\n", why);
     return 1;

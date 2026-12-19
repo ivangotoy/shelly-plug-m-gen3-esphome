@@ -167,6 +167,13 @@ api:
         - api.respond:
             success: !lambda "return plugext::apply_unit();"
             error_message: !lambda "return plugext::prov_error();"
+    # By hand only (provision.py --repair-credentials): rewrites the stored credentials from the set the reader verifies
+    # when a bad selector, bank or legacy key refuses every apply; no restart (glue/maint.h repair_credentials).
+    - action: repair_credentials
+      then:
+        - api.respond:
+            success: !lambda "return plugext::repair_credentials();"
+            error_message: !lambda "return plugext::prov_error();"
 
 # Uploads only encrypted with the unit key and with no start pending; the relay may be on (held on through the
 # restart). In safe mode the saved key alone. The web upload that captive_portal brings (POST /update, no key check,

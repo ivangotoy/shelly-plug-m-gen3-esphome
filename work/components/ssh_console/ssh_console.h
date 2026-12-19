@@ -40,7 +40,8 @@ class SSHConsole : public Component {
   void set_host_key(const std::string &host_key) { this->host_key_ = host_key; }
   void set_authorized_keys(const std::string &keys) { this->authorized_keys_ = keys; }
   void set_relay(switch_::Switch *relay) { this->relay_ = relay; }
-  // Relay command of the console: runs in the main loop with 0 off, 1 on, 2 toggle; returns the relay state.
+  // Relay command of the console: runs in the main loop with 0 off, 1 on, 2 toggle and the start's age in ms;
+  // returns whether the request was accepted.
   void set_relay_request(std::function<bool(int, uint32_t)> fn) { this->relay_request_ = std::move(fn); }
   // Restart of the console: runs in the main loop; returns why it is refused, else nullptr. With now false it only
   // answers; with now true it restarts. Without it the console refuses every restart.
@@ -128,22 +129,47 @@ class SSHConsole : public Component {
   Mutex status_mu_;
   char status_buf_[1024]{};
   uint32_t status_ms_{0};
-  // Commands for the main loop: a stop is always taken and cancels a waiting start; a start is refused while a
-  // stop waits. done_ counts the handled commands; relay_on_ and led_on_ are the states after the last loop.
-  std::atomic<uint8_t> relay_stop_{0}, relay_start_{0}, led_cmd_{0};
+  // One request of the console to the main loop and the loop's answer to it (PHASE_ prefix left out here): the
+  // console posts (IDLE to POSTED), the loop claims (POSTED to CLAIMED) and answers (CLAIMED to ANSWERED), the console
+  // reads the answer and frees it (IDLE). On its timeout the console withdraws a posted request it may withdraw
+  // (POSTED to IDLE) or leaves it to be done (POSTED to LEFT: the loop takes it, LEFT to DETACHED); a claimed one it
+  // leaves (CLAIMED to DETACHED). The loop frees a detached request once done. Restart, relay stop, relay start and
+  // LED each have their own.
+  enum class Phase : uint8_t {
+    PHASE_IDLE,
+    PHASE_POSTED,
+    PHASE_LEFT,
+    PHASE_CLAIMED,
+    PHASE_ANSWERED,
+    PHASE_DETACHED,
+  };
+  // How the console's wait for its answer ended (WAIT_ prefix left out in the comments).
+  enum class Wait : uint8_t { WAIT_ANSWERED, WAIT_WITHDRAWN, WAIT_LEFT, WAIT_UNKNOWN };
+  struct Request {
+    std::atomic<Phase> phase{Phase::PHASE_IDLE};
+    std::atomic<uint8_t> cmd{0};            // relay start: 1 on, 2 toggle; LED: 1 off, 2 on, 3 toggle
+    std::atomic<bool> ok{false}, on{false};  // the loop's answer: accepted, and the state after it
+  };
+  // Commands for the main loop: a stop is always taken (never withdrawn); a start is refused while a stop is
+  // with the loop, and a start the loop did not take in 2 s is withdrawn, so no start ever waits behind a stop. An LED
+  // command is never withdrawn. A command while an earlier one of its kind is still with the loop is busy (the earlier
+  // one is done). relay_on_ and led_on_ are the states of the last snapshot.
+  Request relay_stop_, relay_start_, led_req_;
   std::atomic<uint32_t> relay_start_ms_{0};  // millis() when the waiting start was asked
-  std::atomic<uint32_t> done_{0};
-  std::atomic<bool> relay_on_{false}, led_on_{false}, relay_ok_{true};
-  bool wait_done_(uint32_t before);
+  std::atomic<bool> relay_on_{false}, led_on_{false};
+  bool claim_(std::atomic<Phase> &phase);                 // main loop
+  void answered_(std::atomic<Phase> &phase);              // main loop, after the answer is stored
+  Wait await_(std::atomic<Phase> &phase, bool withdraw);  // console
   void snapshot_();
 
   struct ssh_server_callbacks_struct server_cb_{};
   struct ssh_channel_callbacks_struct channel_cb_{};
   ssh_channel channel_{nullptr};
   bool authenticated_{false};
-  std::atomic<bool> restart_requested_{false};
+  std::atomic<Phase> restart_phase_{Phase::PHASE_IDLE};
   RestartRequest restart_request_{nullptr};
-  std::atomic<const char *> restart_why_{nullptr};  // the refusal of the last restart, nullptr when it goes ahead
+  std::atomic<const char *> restart_why_{nullptr};  // the loop's answer to the claimed restart, nullptr: goes ahead
+  static constexpr const char *ALREADY_SCHEDULED = "already scheduled";  // answer while restart_due_ is set
   bool restart_due_{false};                         // main loop only
   uint32_t restart_at_{0};
 };

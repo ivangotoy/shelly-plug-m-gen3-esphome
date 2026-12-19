@@ -20,6 +20,12 @@ KEYS = ("name", "api_key", "web_username", "web_password", "ssh_username", "ssh_
 OPTIONAL = ("mac",)
 SCRIPT_KEYS = ("name", "api_key", "web_username", "web_password")
 
+# sk- keys: the plug refuses them only as the first key (cred_check reads the first bytes of the whole value); a later
+# line goes to libssh 0.12.2 (work/plugm-full.yaml), whose ssh_key_type_from_name knows both sk- types and whose
+# server-side check of an sk signature is not under WITH_FIDO2
+# (https://gitlab.com/libssh/libssh-mirror/-/raw/libssh-0.12.2/src/pki.c and src/pki_mbedcrypto.c at that tag; FIDO/U2F
+# keys are new in 0.12.0: https://www.libssh.org/2026/02/10/libssh-0.12.0-and-0.11.4-security-releases/). An sk login
+# end to end on the plug has not been tested.
 PUBKEY = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|"
                     r"sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,2}( [^\r\n]*)?$")
 
@@ -84,14 +90,21 @@ def _check(key, v):
     if key == "ssh_authorized_keys":
         if len(v) > 1535:
             return "longer than 1535 bytes"
-        lines = [x for x in v.splitlines() if x.strip()]
+        if v and not v.startswith(("ssh-", "ecdsa-")):  # the plug checks the first bytes of the whole value
+            return "does not start with ssh- or ecdsa- (no blank line or sk- key first)"
+        # As the plug reads them (ssh_console.cpp key_authorized_): lines split on \n only, a \r only at a line end
+        # (CRLF), blank and # comment lines skipped.
+        lines = v.split("\n")
+        if any("\r" in x.removesuffix("\r") for x in lines):
+            return "bare CR inside a line"
+        lines = [x.removesuffix("\r") for x in lines if x.strip() and not x.lstrip(" \t").startswith("#")]
         return None if all(PUBKEY.match(x) for x in lines) else "a line is not an OpenSSH public key"
     if key == "ssh_host_key":
         if v == "":
             return None
         if len(v) > 1535:
             return "longer than 1535 bytes"
-        t = v.strip()
+        t = v.rstrip()  # the plug checks the first bytes: no leading whitespace
         ok = t.startswith("-----BEGIN OPENSSH PRIVATE KEY-----") and t.endswith("-----END OPENSSH PRIVATE KEY-----")
         return None if ok else "not an OpenSSH private key"
     if key == "gotify_token":

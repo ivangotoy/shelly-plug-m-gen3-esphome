@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host tests: test_logic.cpp (work/plug_logic.h and the shared glue includes, with the reproductions against
 # tests/old_logic.h and tests/old_overload.h), the further programs (glue_test.py, ops.py, import_cases.py,
-# plug-rules-test.yml), ext_glue.py (functions of plug_ext.h outside work/glue), landing_test.js (the LAN page), trip_trace.cpp (the readings before a trip), provision_store.cpp (the credential banks), stack_report.py (the build's stack report, against synthetic frames), the dashboard queries through promtool (dashboard_check.py) and static checks of work/. One line per test, then "passed N failed M".
+# plug-rules-test.yml), ext_glue.py (functions of plug_ext.h outside work/glue, the /state.json formatters of glue/state_json.h), state_scope.py (the real state_json_ body compiled in its one scope), landing_test.js (the LAN page), trip_trace.cpp (the readings before a trip), provision_store.cpp (the credential banks), stack_report.py (the build's stack report, against synthetic frames, and the SSH task stack floor of work/components/ssh_console), the dashboard queries through promtool (dashboard_check.py) and static checks of work/. One line per test, then "passed N failed M".
 # Exit 1 on any failed test, on a nonzero or missing child status, on a summary that does not match the lines, and on
 # a missing tool (g++, node, python3 with PyYAML, promtool or the prom/prometheus:v3.7.3 image).
 # Build output goes to a new directory under ${TMPDIR:-out}/plug-tests, removed at the end.
@@ -110,6 +110,7 @@ program scripts python3 "$T/scripts_test.py"
 program adapter python3 "$T/adapter_test.py"
 program ota_gate python3 "$T/ota_gate_test.py"
 program ext_glue python3 "$T/ext_glue.py"
+program state_scope python3 "$T/state_scope.py"
 program history_render node "$T/history_render.js"
 program landing node "$T/landing_test.js"
 program generated_gate python3 "$T/generated_gate.py"
@@ -117,7 +118,7 @@ program stack_report python3 "$T/stack_report.py"
 "${PROMTOOL[@]}" test rules tests/plug-rules-test.yml > "$S/promtool.log" 2>&1
 rc=$?
 [ "$rc" -eq 0 ] || tail -15 "$S/promtool.log"
-check t4_promtool_rules "$rc"
+check promtool_rules "$rc"
 "${PROMTOOL[@]}" test rules tests/plug-rules-units-test.yml > "$S/promtool2.log" 2>&1
 rc=$?
 [ "$rc" -eq 0 ] || tail -15 "$S/promtool2.log"
@@ -127,8 +128,9 @@ rc=$?
 [ "$rc" -eq 0 ] || head -20 "$S/monitoring.log"
 check monitoring_selectors "$rc"
 # Dashboard queries evaluated by Prometheus itself (promtool, offline): every target returns data while the unit is
-# scraped, every current-state target returns nothing while it is not, and two broken copies (group_left() on "and",
-# a dropped up gate) must fail, so the check cannot pass without evaluating the queries.
+# scraped, every current-state target returns nothing while it is not, the closing margin and the net unpriced energy
+# have their values, and four broken copies (group_left() on "and", a dropped up gate, either subtraction turned into
+# an addition) must fail, so the check cannot pass without evaluating the queries.
 DD="$(mktemp -d -p "$S")"
 chmod 755 "$DD"
 promtool_dd() {
@@ -164,6 +166,8 @@ dash_case() {
 dash_case dashboard_promql dash.yml pass ""
 dash_case dashboard_rejects_group_left dash-gl.yml fail 'no grouping allowed for "and" operation' --mutate group_left
 dash_case dashboard_rejects_ungated dash-ungated.yml fail 'exp: nil' --mutate ungate
+dash_case dashboard_rejects_margin_sign dash-margin.yml fail 'got: {} 4.789E+03' --mutate margin_sign
+dash_case dashboard_rejects_net_sign dash-net.yml fail 'got: {} 8E+00' --mutate net_sign
 # work/components/prometheus is a changed copy of ESPHome's component. Its upstream files in the build
 # image must still be the ones the copy was made from (UPSTREAM.sha256); a new image fails here until the copy is
 # compared with the new upstream files and the hashes are renewed.
@@ -235,11 +239,11 @@ hv=$(grep -rc 'static const uint32_t HIST_VERSION = 1;' "$N" --include='*.h' | a
 check static_history_format_version_1 $([ "$hv" -eq 1 ]; echo $?)
 # Service hold is removed: no entity, no "hold" key in /state.json, no script that reads or switches
 # it (provision.py's API paths have no host harness).
-hold=$( { grep -nE 'name: "Service hold"|service_hold_sw|json_bool_\(o, "hold"' "$N/plugm-full.yaml" "$N/plug_ext.h"
+hold=$( { grep -nE 'name: "Service hold"|service_hold_sw|json_bool_\(o, "hold"' "$N/plugm-full.yaml" "$N/plug_ext.h" "$N/glue/state_json.h"
   grep -nF 'Service hold' "$R/scripts/upload.sh" "$R/scripts/verify.sh" "$R/scripts/plugcheck.py" "$R/scripts/provision.py"
   grep -nF 'Service%20hold' "$R/scripts/upload.sh"; } || true)
 check static_no_service_hold $([ -z "$hold" ]; echo $?) "$(printf '%s' "$hold" | head -3 | tr '\n' ' ')"
-# upload.sh sends an image with the relay on only when it has the relay pin hold (plugcheck.py holdsafe looks for
+# upload.sh sends only an image with the relay pin hold, relay on or off (plugcheck.py holdsafe looks for
 # HOLD_MARK, a reason text of plug_logic.h): the text must stay there.
 hm=$(sed -n 's/^HOLD_MARK = b"\(.*\)"$/\1/p' "$R/scripts/plugcheck.py")
 check static_hold_mark_in_firmware $([ -n "$hm" ] && grep -qF "\"$hm\"" "$N/plug_logic.h"; echo $?) "$hm"

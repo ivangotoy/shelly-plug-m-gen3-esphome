@@ -4,9 +4,10 @@ layout, and the run receipt. Exit 0 = pass, 1 = fail (reason on stdout), 2 = usa
 
   plugcheck.py image FILE                       print "sha256 size elf64" of an OTA app image (checked shape)
   plugcheck.py field FILE KEY                   print one field of an ESPHome entity JSON answer ("value", "state")
-  plugcheck.py state FILE UNIT ELF [MAC [SLOT]] check /state.json of the new image (MAC if given; running slot not
-                                                SLOT if given); print "upd boot uptime slot"
-  plugcheck.py pre FILE UNIT [MAC]              preflight on /state.json: unit, MAC; print the slot and the relay
+  plugcheck.py state FILE UNIT ELF [MAC [SLOT]] check /state.json of the new image (MAC if given; running slot app_0
+                                                or app_1, not SLOT if given); print "upd boot uptime slot"
+  plugcheck.py pre FILE UNIT [MAC]              preflight on /state.json: unit, MAC, running slot app_0 or app_1;
+                                                print the slot and the relay
                                                 ("false" only for a clean false, else "true")
   plugcheck.py metrics FILE                     a complete scrape with valid required samples
   plugcheck.py layout CSV TEXT [legacy]         "Partition layout" equals the CSV (label, offset, size, type, subtype,
@@ -24,6 +25,7 @@ import sys
 import time
 
 APP_SLOT = 0x300000
+SLOTS = ("app_0", "app_1")  # the app partition labels of work/PlugMG3-stock-2.2.0.csv, as /state.json names them
 # Text only images with the relay pin hold have (reason_text of Reason::KEPT_TIMEOUT in work/plug_logic.h; tests/run.sh
 # checks it is still there). Such an image releases a held relay pin at boot; an older one never does, so after an
 # upload with the relay on it would keep the relay on with every cut-off defeated until the power is removed.
@@ -86,8 +88,8 @@ def ident(j, unit, mac):
         fail(f"state: unit {j.get('unit')!r}, expected {unit!r}")
     if mac and str(j.get("mac", "")).lower() != mac.lower():
         fail(f"state: MAC {j.get('mac')!r}, expected {mac}")
-    if not isinstance(j.get("slot"), str) or not j["slot"]:
-        fail("state: no running slot")
+    if j.get("slot") not in SLOTS:
+        fail(f"state: invalid running slot {j.get('slot')!r}")
 
 
 def pre(path, unit, mac=""):

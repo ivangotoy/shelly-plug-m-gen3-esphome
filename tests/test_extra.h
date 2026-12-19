@@ -138,12 +138,12 @@ TEST(settings_value_checks) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Appliance health with synthetic day history
-static std::vector<Bucket> s2_days(int n, float kwh, uint32_t first_key = 1000) {
+static std::vector<Bucket> health_days(int n, float kwh, uint32_t first_key = 1000) {
   std::vector<Bucket> v;
   for (int k = 0; k < n; k++) v.push_back(Bucket{first_key + (uint32_t) k, kwh, 0, 0});
   return v;
 }
-static Health s2_eval(HealthState &st, const std::vector<Bucket> &d, float pct = 30, float floor = 0.2f) {
+static Health health_eval(HealthState &st, const std::vector<Bucket> &d, float pct = 30, float floor = 0.2f) {
   float mean;
   int bn;
   return health_step(st, d.data(), (int) d.size(), true, pct, floor, mean, bn);
@@ -152,18 +152,18 @@ static Health s2_eval(HealthState &st, const std::vector<Bucket> &d, float pct =
 TEST(health_silent_until_enough_days) {
   HealthState st = health_blank(0);
   for (int n = 1; n <= 9; n++) {
-    auto d = s2_days(n, 2.0f);
+    auto d = health_days(n, 2.0f);
     d[n - 1].kwh = 0.1f;  // open day
     if (n >= 3) d[n - 2].kwh = d[n - 3].kwh = 9.0f;  // the last two completed days far above
-    CHECK(s2_eval(st, d) == Health::WAITING);
+    CHECK(health_eval(st, d) == Health::WAITING);
   }
   // 10 buckets: 7 baseline + 2 candidates + today -> the alert fires once.
-  auto d = s2_days(10, 2.0f);
+  auto d = health_days(10, 2.0f);
   d[8].kwh = d[7].kwh = 4.0f;
   HealthState st2 = health_blank(0);
-  CHECK(s2_eval(st2, d) == Health::ALERT);
+  CHECK(health_eval(st2, d) == Health::ALERT);
   CHECK(st2.alerted == 1 && health_ok(st2));
-  CHECK(s2_eval(st2, d) == Health::ALERT);  // same day again: no new alert, still shown
+  CHECK(health_eval(st2, d) == Health::ALERT);  // same day again: no new alert, still shown
   HealthState off = health_blank(0);
   float mean;
   int bn;
@@ -171,15 +171,15 @@ TEST(health_silent_until_enough_days) {
 }
 
 TEST(health_needs_both_days_and_floor) {
-  auto d = s2_days(10, 2.0f);
+  auto d = health_days(10, 2.0f);
   d[8].kwh = 4.0f;  // only yesterday high
   HealthState st = health_blank(0);
-  CHECK(s2_eval(st, d) == Health::NORMAL);
+  CHECK(health_eval(st, d) == Health::NORMAL);
   // Both above by percent but under the absolute floor (small load).
-  auto s = s2_days(10, 0.1f);
+  auto s = health_days(10, 0.1f);
   s[8].kwh = s[7].kwh = 0.2f;
   HealthState st2 = health_blank(0);
-  CHECK(s2_eval(st2, s) == Health::NORMAL);
+  CHECK(health_eval(st2, s) == Health::NORMAL);
   float mean;
   int bn;
   health_blank(0);
@@ -190,7 +190,7 @@ TEST(health_needs_both_days_and_floor) {
 
 TEST(health_skips_flagged_days_and_baseline_change) {
   // 12 days; two baseline days flagged missing/partial: still 7 eligible days (needs the older ones).
-  auto d = s2_days(12, 2.0f);
+  auto d = health_days(12, 2.0f);
   d[5].flags = B_MISSING;
   d[6].flags = B_PARTIAL;
   d[5].kwh = 50.0f;  // a flagged day does not enter the mean
@@ -201,7 +201,7 @@ TEST(health_skips_flagged_days_and_baseline_change) {
   CHECK(health_step(st, d.data(), 12, true, 30, 0.2f, mean, bn) == Health::ALERT);
   CHECK(bn == 7 && std::fabs(mean - 2.0f) < 1e-5f);
   // A calibration change (B_CAL) ends the baseline: days before it are not compared.
-  auto c = s2_days(12, 2.0f);
+  auto c = health_days(12, 2.0f);
   c[3].flags = B_CAL;
   c[10].kwh = c[9].kwh = 4.0f;
   HealthState st2 = health_blank(0);
@@ -209,18 +209,18 @@ TEST(health_skips_flagged_days_and_baseline_change) {
   CHECK(bn == 5);
   // A settings change moves baseline_from: older days do not count.
   HealthState st3 = health_blank(1004);
-  CHECK(s2_eval(st3, s2_days(12, 2.0f)) == Health::WAITING);
+  CHECK(health_eval(st3, health_days(12, 2.0f)) == Health::WAITING);
   // A flagged candidate day is not judged.
-  auto f = s2_days(10, 2.0f);
+  auto f = health_days(10, 2.0f);
   f[8].kwh = f[7].kwh = 4.0f;
   f[8].flags = B_PARTIAL;
   HealthState st4 = health_blank(0);
-  CHECK(s2_eval(st4, f) == Health::WAITING);
+  CHECK(health_eval(st4, f) == Health::WAITING);
 }
 
 TEST(health_rearms_after_two_normal_days) {
   // Rolling 20-day history, evaluated day by day as days close.
-  std::vector<Bucket> all = s2_days(40, 2.0f);
+  std::vector<Bucket> all = health_days(40, 2.0f);
   for (int k = 12; k <= 13; k++) all[k].kwh = 4.0f;   // first incident
   for (int k = 14; k <= 15; k++) all[k].kwh = 4.0f;   // still high: no repeat
   all[16].kwh = 2.0f;                                   // one normal day
@@ -237,7 +237,7 @@ TEST(health_rearms_after_two_normal_days) {
     int lo = today - 19 < 0 ? 0 : today - 19;
     std::vector<Bucket> win(all.begin() + lo, all.begin() + today + 1);
     bool was = st.alerted;
-    Health h = s2_eval(st, win);
+    Health h = health_eval(st, win);
     if (h == Health::ALERT && !was) {
       alerts++;
       at.push_back(today);
@@ -337,16 +337,16 @@ TEST(nonce_single_use_bound_and_expiring) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Network guard
-static NetRound s2_ok() { return NetRound{true, true, true, true}; }
-static NetRound s2_modem_down() { return NetRound{true, false, false, false}; }
-static NetRound s2_upstream_down() { return NetRound{true, true, false, false}; }
-static const int64_t S2_EPOCH = 1800000000;
+static NetRound round_ok() { return NetRound{true, true, true, true}; }
+static NetRound round_modem_down() { return NetRound{true, false, false, false}; }
+static NetRound round_upstream_down() { return NetRound{true, true, false, false}; }
+static const int64_t NET_EPOCH = 1800000000;
 
 TEST(netguard_cycles_once_after_qualifying) {
   NetGuard g;
   NetBudget b = net_blank();
   uint64_t t = 0;
-  int64_t e = S2_EPOCH;
+  int64_t e = NET_EPOCH;
   int cycles = 0, modem_alerts = 0;
   auto round = [&](const NetRound &r) {
     NetAct a = g.round(r, t, e, true, true, "", b);
@@ -356,15 +356,15 @@ TEST(netguard_cycles_once_after_qualifying) {
     if (a == NetAct::MODEM_ALERT) modem_alerts++;
     return a;
   };
-  for (int k = 0; k < 11; k++) round(s2_ok());  // 5.5 min healthy: armed
+  for (int k = 0; k < 11; k++) round(round_ok());  // 5.5 min healthy: armed
   CHECK(g.armed);
   // 10 min of failed rounds = 20 rounds at 30 s, qualifies on the 21st (>= 600 s and >= 20 rounds).
-  for (int k = 0; k < 20; k++) round(s2_modem_down());
+  for (int k = 0; k < 20; k++) round(round_modem_down());
   CHECK(cycles == 0 && modem_alerts == 1);
-  CHECK(round(s2_modem_down()) == NetAct::CYCLE);
+  CHECK(round(round_modem_down()) == NetAct::CYCLE);
   CHECK(b.cycling == 1 && net_attempts_24h(b, e) == 1 && net_ok(b));
   // Still down after the cycle: one attempt per incident.
-  for (int k = 0; k < 60; k++) round(s2_modem_down());
+  for (int k = 0; k < 60; k++) round(round_modem_down());
   CHECK(cycles == 1);
   CHECK(strcmp(g.refused, "one attempt per incident") == 0);
 }
@@ -373,36 +373,36 @@ TEST(netguard_upstream_outage_alerts_only) {
   NetGuard g;
   NetBudget b = net_blank();
   uint64_t t = 0;
-  for (int k = 0; k < 11; k++, t += 30000) g.round(s2_ok(), t, S2_EPOCH, true, true, "", b);
+  for (int k = 0; k < 11; k++, t += 30000) g.round(round_ok(), t, NET_EPOCH, true, true, "", b);
   int ups = 0, cycles = 0;
   for (int k = 0; k < 200; k++, t += 30000) {
-    NetAct a = g.round(s2_upstream_down(), t, S2_EPOCH, true, true, "", b);
+    NetAct a = g.round(round_upstream_down(), t, NET_EPOCH, true, true, "", b);
     ups += a == NetAct::UPSTREAM_ALERT;
     cycles += a == NetAct::CYCLE;
   }
   CHECK(ups == 1 && cycles == 0);
-  CHECK(g.round(s2_ok(), t, S2_EPOCH, true, true, "", b) == NetAct::BACK_ALERT);
+  CHECK(g.round(round_ok(), t, NET_EPOCH, true, true, "", b) == NetAct::BACK_ALERT);
   // No LAN evidence: nothing qualifies.
   NetGuard g2;
-  for (int k = 0; k < 11; k++, t += 30000) g2.round(s2_ok(), t, S2_EPOCH, true, true, "", b);
+  for (int k = 0; k < 11; k++, t += 30000) g2.round(round_ok(), t, NET_EPOCH, true, true, "", b);
   for (int k = 0; k < 200; k++, t += 30000) {
-    CHECK(g2.round(NetRound{false, false, false, false}, t, S2_EPOCH, true, true, "", b) == NetAct::NONE);
+    CHECK(g2.round(NetRound{false, false, false, false}, t, NET_EPOCH, true, true, "", b) == NetAct::NONE);
   }
 }
 
 TEST(netguard_refusals_and_lockout) {
   auto qualify = [](NetGuard &g, NetBudget &b, uint64_t &t, int64_t &e, bool clock, bool perm, const char *blk) {
     NetAct last = NetAct::NONE;
-    for (int k = 0; k < 11; k++, t += 30000, e += 30) g.round(s2_ok(), t, e, clock, perm, blk, b);
+    for (int k = 0; k < 11; k++, t += 30000, e += 30) g.round(round_ok(), t, e, clock, perm, blk, b);
     for (int k = 0; k < 25; k++, t += 30000, e += 30) {
-      NetAct a = g.round(s2_modem_down(), t, e, clock, perm, blk, b);
+      NetAct a = g.round(round_modem_down(), t, e, clock, perm, blk, b);
       if (a == NetAct::CYCLE || a == NetAct::LOCKOUT) return a;
       if (a != NetAct::NONE) last = a;
     }
     return last;
   };
   uint64_t t = 0;
-  int64_t e = S2_EPOCH;
+  int64_t e = NET_EPOCH;
   {
     NetGuard g;
     NetBudget b = net_blank();
@@ -426,10 +426,10 @@ TEST(netguard_refusals_and_lockout) {
   NetBudget b = net_blank();
   CHECK(qualify(g, b, t, e, true, true, "") == NetAct::CYCLE);
   CHECK(b.lockout == 0);
-  for (int k = 0; k < 21; k++, t += 30000, e += 30) g.round(s2_ok(), t, e, true, true, "", b);  // rearm 10 min
+  for (int k = 0; k < 21; k++, t += 30000, e += 30) g.round(round_ok(), t, e, true, true, "", b);  // rearm 10 min
   CHECK(qualify(g, b, t, e, true, true, "") == NetAct::CYCLE);
   CHECK(b.lockout == 1 && net_ok(b));
-  for (int k = 0; k < 21; k++, t += 30000, e += 30) g.round(s2_ok(), t, e, true, true, "", b);
+  for (int k = 0; k < 21; k++, t += 30000, e += 30) g.round(round_ok(), t, e, true, true, "", b);
   CHECK(qualify(g, b, t, e, true, true, "") == NetAct::REFUSED);
   NetGuard after_boot;
   CHECK(qualify(after_boot, b, t, e, true, true, "") == NetAct::REFUSED);
@@ -440,11 +440,11 @@ TEST(netguard_refusals_and_lockout) {
   CHECK(qualify(after_boot, b, t, e, true, true, "") == NetAct::LOCKOUT);
   // After 24 h the window frees: a new attempt is allowed.
   NetBudget w = net_blank();
-  w.attempts[0] = S2_EPOCH;
-  w.attempts[1] = S2_EPOCH + 100;
+  w.attempts[0] = NET_EPOCH;
+  w.attempts[1] = NET_EPOCH + 100;
   w.check = net_check(w);
-  CHECK(net_attempts_24h(w, S2_EPOCH + 86401) == 1);
-  CHECK(net_attempts_24h(w, S2_EPOCH + 86500) == 0);
+  CHECK(net_attempts_24h(w, NET_EPOCH + 86401) == 1);
+  CHECK(net_attempts_24h(w, NET_EPOCH + 86500) == 0);
 }
 
 // The one attempt of an incident is in the saved record (old pad byte, 0 in older records), so a restart does
@@ -453,7 +453,7 @@ TEST(netguard_incident_saved_across_restart) {
   // An older record: same layout, the byte that is now incident_used was pad[0] = 0.
   NetBudget old{};
   old.version = NET_VERSION;
-  old.attempts[1] = S2_EPOCH - 90000;
+  old.attempts[1] = NET_EPOCH - 90000;
   old.check = net_check(old);
   unsigned char raw[sizeof(NetBudget)];
   memcpy(raw, &old, sizeof raw);
@@ -463,14 +463,14 @@ TEST(netguard_incident_saved_across_restart) {
   auto rounds = [](NetGuard &g, NetBudget &bb, uint64_t &t, int64_t &e, int n, bool ok) {
     NetAct last = NetAct::NONE;
     for (int k = 0; k < n; k++, t += 30000, e += 30) {
-      NetAct a = g.round(ok ? s2_ok() : s2_modem_down(), t, e, true, true, "", bb);
+      NetAct a = g.round(ok ? round_ok() : round_modem_down(), t, e, true, true, "", bb);
       if (a == NetAct::CYCLE || a == NetAct::LOCKOUT) return a;
       if (a != NetAct::NONE) last = a;
     }
     return last;
   };
   uint64_t t = 0;
-  int64_t e = S2_EPOCH;
+  int64_t e = NET_EPOCH;
   NetGuard g;
   rounds(g, b, t, e, 11, true);
   CHECK(rounds(g, b, t, e, 25, false) == NetAct::CYCLE);
@@ -484,11 +484,11 @@ TEST(netguard_incident_saved_across_restart) {
   CHECK(g3.armed && b.incident_used == 0 && net_ok(b));
   // Attempt history later than the clock: no cycle.
   NetBudget f = net_blank();
-  f.attempts[1] = S2_EPOCH + 86400 * 30;
+  f.attempts[1] = NET_EPOCH + 86400 * 30;
   f.check = net_check(f);
   NetGuard g4;
   uint64_t t4 = 0;
-  int64_t e4 = S2_EPOCH;
+  int64_t e4 = NET_EPOCH;
   rounds(g4, f, t4, e4, 11, true);
   CHECK(rounds(g4, f, t4, e4, 25, false) == NetAct::REFUSED);
   CHECK(strcmp(g4.refused, "attempt history later than the clock") == 0);
@@ -499,20 +499,62 @@ TEST(netguard_arms_only_after_both_probes) {
   NetGuard g;
   NetBudget b = net_blank();
   uint64_t t = 0;
-  int64_t e = S2_EPOCH;
+  int64_t e = NET_EPOCH;
   for (int k = 0; k < 30; k++, t += 30000, e += 30) g.round(NetRound{true, true, true, false}, t, e, true, true, "", b);
   CHECK(!g.armed);
   NetAct last = NetAct::NONE;
   for (int k = 0; k < 25; k++, t += 30000, e += 30) {
-    NetAct a = g.round(s2_modem_down(), t, e, true, true, "", b);
+    NetAct a = g.round(round_modem_down(), t, e, true, true, "", b);
     CHECK(a != NetAct::CYCLE);
     if (a != NetAct::NONE) last = a;
   }
   CHECK(last == NetAct::REFUSED && strcmp(g.refused, "not armed") == 0);
-  g.round(s2_ok(), t, e, true, true, "", b);
+  g.round(round_ok(), t, e, true, true, "", b);
   t += 30000;
-  for (int k = 0; k < 11; k++, t += 30000, e += 30) g.round(s2_ok(), t, e, true, true, "", b);
+  for (int k = 0; k < 11; k++, t += 30000, e += 30) g.round(round_ok(), t, e, true, true, "", b);
   CHECK(g.armed);
+}
+
+// A probe reply from before an outage is no evidence for the next healthy period: both probes must answer in it.
+TEST(netguard_probe_replies_do_not_carry_into_next_healthy_period) {
+  NetGuard g;
+  NetBudget b = net_blank();
+  int64_t e = NET_EPOCH;
+  g.round(NetRound{true, true, false, true}, 1, e, true, true, "", b);  // only probe 2 answers
+  e += 30;
+  CHECK(g.round(round_upstream_down(), 30001, e, true, true, "", b) == NetAct::UPSTREAM_ALERT);
+  uint64_t t = 60001;
+  for (; t <= 60001 + NET_ARM_MS; t += 30000) {  // only probe 1, past the arming time of the new period
+    e += 30;
+    g.round(NetRound{true, true, true, false}, t, e, true, true, "", b);
+    CHECK(!g.armed);
+  }
+  e += 30;
+  g.round(round_ok(), t, e, true, true, "", b);  // both probes in the same period, long enough
+  CHECK(g.armed);
+}
+
+// An armed guard has seen both probes; after its cycle the outage ends and the rearm period starts without those
+// replies: one probe alone does not rearm it, both probes in the new period do.
+TEST(netguard_rearm_after_cycle_needs_both_probes_again) {
+  NetGuard g;
+  NetBudget b = net_blank();
+  uint64_t t = 1;
+  int64_t e = NET_EPOCH;
+  for (int k = 0; k < 11; k++, t += 30000, e += 30) g.round(round_ok(), t, e, true, true, "", b);
+  CHECK(g.armed && g.p1_seen && g.p2_seen);
+  NetAct last = NetAct::NONE;
+  for (int k = 0; k < 21 && last != NetAct::CYCLE; k++, t += 30000, e += 30) {
+    last = g.round(round_modem_down(), t, e, true, true, "", b);
+  }
+  CHECK(last == NetAct::CYCLE && !g.armed && b.incident_used == 1);
+  uint64_t start = t;
+  for (; t <= start + NET_REARM_MS + 30000; t += 30000, e += 30) {  // only probe 1, past the rearm time
+    g.round(NetRound{true, true, true, false}, t, e, true, true, "", b);
+    CHECK(!g.armed && b.incident_used == 1);
+  }
+  g.round(round_ok(), t, e, true, true, "", b);
+  CHECK(g.armed && b.incident_used == 0 && net_ok(b));
 }
 
 TEST(netguard_cycle_uses_controller_power_cycle) {

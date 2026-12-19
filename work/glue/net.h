@@ -111,10 +111,15 @@ inline std::string &net_status_() {
 }
 inline std::string net_text() { return net_status_(); }
 
+// sync: saved, synced and read back (the record before a power cycle); a save the flash did not take fails.
 inline bool net_budget_save_(bool sync) {
   auto &p = P();
   bool ok = p.net_pref.save(&p.net_budget);
-  if (sync) ok = p.net_pref.sync() && ok;
+  if (sync) {
+    plogic::NetBudget back{};
+    ok = p.net_pref.sync() && ok && p.net_pref.load(&back) && plogic::net_ok(back) &&
+         memcmp(&back, &p.net_budget, sizeof back) == 0;
+  }
   if (!ok) ESP_LOGE(PX_TAG, "network guard record: save failed");
   return ok;
 }
@@ -244,8 +249,8 @@ inline void net_tick_(uint64_t now) {
                                      "network lockout\"");
       break;
     case plogic::NetAct::CYCLE: {
-      // The attempt is saved and synced before the relay opens; without that, no cycle (the attempt still
-      // counts in RAM).
+      // The attempt is saved, synced and read back before the relay opens; without that, no cycle (the attempt
+      // still counts in RAM).
       if (!net_budget_save_(true)) {
         p.net_budget.cycling = 0;
         p.net_budget.check = plogic::net_check(p.net_budget);
