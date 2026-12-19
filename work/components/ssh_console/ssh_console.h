@@ -171,6 +171,9 @@ class SSHConsole : public Component {
   std::atomic<const char *> restart_why_{nullptr};  // the loop's answer to the claimed restart, nullptr: goes ahead
   static constexpr const char *ALREADY_SCHEDULED = "already scheduled";  // answer while restart_due_ is set
   bool restart_due_{false};                         // main loop only
+  // Set by the main loop with restart_due_, cleared when a restart refused at fire time clears it; read by cmd_relay
+  // after its post (the console refuses a relay command while a restart is scheduled).
+  std::atomic<bool> restart_pending_{false};
   uint32_t restart_at_{0};
 };
 

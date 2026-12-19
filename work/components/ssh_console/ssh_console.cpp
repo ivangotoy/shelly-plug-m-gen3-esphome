@@ -108,7 +108,7 @@ void SSHConsole::loop() {
   if (this->restart_due_ && millis() - this->restart_at_ >= 300 && !waiting(this->relay_stop_.phase) &&
       !waiting(this->relay_start_.phase)) {
     this->restart_due_ = false;
-    this->restart_request_(true);
+    if (this->restart_request_(true) != nullptr) this->restart_pending_.store(false);  // refused: not scheduled now
   }
   // Console commands, in the main loop, each answered through its own request only; a console that gave up
   // waiting is never waited for.
@@ -119,6 +119,7 @@ void SSHConsole::loop() {
     this->restart_why_.store(why);
     if (why == nullptr) {
       this->restart_due_ = true;
+      this->restart_pending_.store(true);
       this->restart_at_ = millis();
     }
     this->answered_(this->restart_phase_);
@@ -717,6 +718,16 @@ int SSHConsole::cmd_relay(void *context, int argc, char **argv) {
     }
   }
   Request &r = off ? console->relay_stop_ : console->relay_start_;
+  // Posted first, the restart flag read after: the loop sets the flag before it reads the phases at the restart, so
+  // either it sees this post and does it first, or this read sees the flag. Flag set: the own request is withdrawn
+  // and refused; a withdrawal that fails means the loop took it, so its answer is waited for as below.
+  if (console->restart_pending_.load()) {
+    Phase posted = Phase::PHASE_POSTED;
+    if (r.phase.compare_exchange_strong(posted, Phase::PHASE_IDLE)) {
+      console->write_("refused: a restart is scheduled, relay not changed\r\n");
+      return 1;
+    }
+  }
   // An unclaimed start is withdrawn (never left to run later); an OFF stays and is done by the loop.
   switch (console->await_(r.phase, !off)) {
     case Wait::WAIT_WITHDRAWN:

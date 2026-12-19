@@ -1549,7 +1549,9 @@ TEST(SSH_relay_start_claimed_at_the_timeout_is_outcome_unknown){
   CHECK(has(third,"relay: off\r\n") && actions==std::vector<int>{1,2});
   reset_relay();
 }
-// A toggle that switches off is posted as a start: a due restart waits for it as well.
+// A relay request the loop finds posted when the restart is due is done first (a toggle that switches off is posted
+// as a start): the restart waits for the next loop. Posted here by hand, as the console no longer posts a relay
+// command once the restart is scheduled; only a post whose withdrawal the loop's claim beat can still be there.
 TEST(SSH_toggle_off_before_due_restart){
   reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
   c.relay_->state=true;
@@ -1559,8 +1561,10 @@ TEST(SSH_toggle_off_before_due_restart){
   now+=310;
   int restarts_at_toggle=-1;
   on_relay=[&]{restarts_at_toggle=restarts;};
-  relay(c,"toggle");
-  CHECK(restarts_at_toggle==0 && !c.relay_->state);
+  c.relay_start_.cmd.store(2); c.relay_start_ms_.store(now);
+  c.relay_start_.phase.store(SSHConsole::Phase::PHASE_POSTED);
+  c.loop();
+  CHECK(restarts_at_toggle==0 && !c.relay_->state && !restarts);
   c.loop();
   CHECK(restarts==1);
   on_relay=nullptr;
@@ -1575,10 +1579,63 @@ TEST(SSH_stop_before_due_restart){
   now+=299; c.loop();
   CHECK(!restarts);
   now+=11;
-  relay(c,"off");
+  c.relay_stop_.phase.store(SSHConsole::Phase::PHASE_POSTED);
+  c.loop();
   CHECK(!c.relay_->state && !restarts && actions==std::vector<int>{0});
   c.loop();
   CHECK(restarts==1);
+  reset_relay();
+}
+// Once a restart is scheduled a relay command (off, on, toggle) is refused and not posted: the restart cannot take
+// it in the moment it fires. The relay is not changed and the restart still goes ahead.
+TEST(SSH_relay_commands_refused_once_restart_is_scheduled){
+  for(const char *arg : {"off","on","toggle"}){
+    reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
+    c.relay_->state=true;
+    on_delay=[&]{c.loop();};
+    run(c);
+    CHECK(has(c.out,"restarting") && asks==1 && !restarts);
+    c.out.clear();
+    int rc=relay(c,arg);
+    CHECK(rc==1 && has(c.out,"refused: a restart is scheduled, relay not changed"));
+    CHECK(actions.empty() && c.relay_->state);
+    CHECK(c.relay_stop_.phase.load()==SSHConsole::Phase::PHASE_IDLE &&
+          c.relay_start_.phase.load()==SSHConsole::Phase::PHASE_IDLE);
+    on_delay=nullptr; now+=310; c.loop();
+    CHECK(restarts==1);
+  }
+  reset_relay();
+}
+// An OFF posted before the restart was scheduled is done in the same loop and answered; the restart comes after it.
+TEST(SSH_stop_posted_before_the_restart_is_done_first){
+  reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
+  c.relay_->state=true;
+  int restarts_at_stop=-1;
+  on_relay=[&]{restarts_at_stop=restarts;};
+  bool restart_typed=false;
+  on_delay=[&]{
+    if(restart_typed){c.loop(); return;}
+    restart_typed=true; run(c);
+  };
+  relay(c,"off");
+  CHECK(has(c.out,"restarting") && has(c.out,"relay: off\r\n") && !has(c.out,"refused"));
+  CHECK(restarts_at_stop==0 && !c.relay_->state && actions==std::vector<int>{0});
+  on_delay=nullptr; now+=310; c.loop();
+  CHECK(restarts==1);
+  reset_relay();
+}
+// A restart refused when it fires (a storage fault meanwhile) is no longer scheduled: a relay command is taken again.
+TEST(SSH_relay_taken_again_after_the_restart_is_refused_at_fire_time){
+  reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
+  c.relay_->state=true;
+  on_delay=[&]{c.loop();};
+  run(c);
+  CHECK(has(c.out,"restarting") && !restarts);
+  answer="storage fault"; now+=310; c.loop();
+  CHECK(restarts==1);
+  c.out.clear();
+  int rc=relay(c,"off");
+  CHECK(rc==0 && has(c.out,"relay: off\r\n") && actions==std::vector<int>{0} && !c.relay_->state);
   reset_relay();
 }
 // An earlier command of the session that timed out is done by the loop in the same step: its answer is no answer to
