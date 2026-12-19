@@ -108,11 +108,12 @@ inline void apply_unit_tick_() {
   // The restart is marked planned only now, right before it, so a refused apply or a cancelled restart never
   // leaves the mark for a later unplanned boot. Not saved: the old record is put back and the restart is cancelled.
   // A failed write stays queued in ESPHome's preferences and a later sync writes it (as apply_schedule in plug_ext.h
-  // and DevIo::save in glue/io.h), and a sync that answers false may still have written the plan (another queued
-  // record failed): after a failed put-back the plan can be in flash or still queued, and a later unplanned boot would
-  // count as planned and keep the used check time. So the put-back stays pending and is tried again from this tick
-  // every SAVE_RETRY_MS (as the relay record's retry) until saved and synced; meanwhile apply_unit is refused, so no
-  // new plan is made. A restart meanwhile tries it once more first (shutdown() in plug_ext.h, before the final sync).
+  // and DevIo::save in glue/io.h), and a sync that answers false may still have written the plan (the write landed
+  // and the commit failed): after a failed put-back the plan can be in flash or still queued, and a later unplanned
+  // boot would count as planned and keep the used check time. So the put-back stays pending and is tried again from
+  // this tick every SAVE_RETRY_MS (as the relay record's retry) until saved and synced; meanwhile apply_unit is
+  // refused, so no new plan is made. A restart meanwhile tries it once more first (shutdown() in plug_ext.h, before
+  // the final sync).
   auto &p = P();
   plogic::UpdRecord plan = p.upd;
   if (plogic::upd_plan(plan, now_ms())) {

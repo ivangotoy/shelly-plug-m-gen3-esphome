@@ -3570,7 +3570,9 @@ struct NonceBook {
 // continuously for 10 min and at least 20 rounds, after 5 min of healthy operation; the explicit permission; no
 // lockout; a known attempt history (valid clock). One attempt per incident and two per rolling 24 h, then a lockout
 // until "Reset network lockout". An outage with a healthy modem is an alert only. The attempt is saved before the
-// relay opens; a reset during the off phase leaves it off (controller) and is reported as an interrupted cycle.
+// relay opens; a crash during the off phase leaves it off with the manual stop set (Controller::boot); after any
+// other restart the interrupted cycle stops the boot start, so it stays off too. A restart while an attempt is
+// recorded as running sends "modem cycle interrupted" with the relay state the boot decided.
 enum class NetMode : uint8_t { OFF, SHARED, MODEM };
 constexpr uint32_t NET_VERSION = 1;
 constexpr uint64_t NET_ARM_MS = 300000, NET_QUALIFY_MS = 600000, NET_REARM_MS = 600000;

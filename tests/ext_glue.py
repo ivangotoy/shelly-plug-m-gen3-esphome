@@ -45,6 +45,7 @@ static const char *const PX_TAG = "t";
 #define ESP_LOGE(...) log_sink_(__VA_ARGS__)
 // ESPHome's ESP32 preferences: save() queues the bytes (a second save of the key replaces them), sync() writes the
 // queue; a failed write keeps the entry queued, so a later sync (global_preferences->sync(), shutdown) writes it.
+// The global sync tries each queued entry once and then clears the queue: one that fails there needs a new save.
 // load() reads the flash; assigning make_preference() (PrefTag) keeps the test's flash.
 struct PrefTag {};
 template<class T> struct Pref {

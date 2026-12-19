@@ -89,8 +89,8 @@ using ESPTime=Time;
 // queue: ESPHome's preferences as plug_ext.h (apply_schedule) and glue/io.h (DevIo::save) describe them: save()
 // queues the bytes (a second save replaces them), sync() writes the queue, a failed write stays queued and a later
 // sync (flush) writes it. saves: the outcome of the next saves, one character each ('o' queued, 'd' answered false,
-// nothing queued); syncs: of the next syncs ('o' written, 'w' written but answered false (another queued record
-// failed), 'f' answered false, nothing written); when empty, every save is queued and good decides each sync.
+// nothing queued); syncs: of the next syncs ('o' written, 'w' written but answered false (the write landed, the
+// commit failed), 'f' answered false, nothing written); when empty, every save is queued and good decides each sync.
 struct Pref {
   bool good=true, stale=false, refuse=false;
   bool queue=false, have=false; std::string saves, syncs;
@@ -915,9 +915,9 @@ TEST(apply_restart_cancelled_when_plan_not_saved){
   apply_cleanup_();
 }
 // The plan not saved and the old record not saved back either: the plan may be in flash (the failed sync wrote it
-// while another queued record failed) or still queued (the restore was not taken). The restore is tried again from
-// the tick until saved and synced: the flash ends with the old record, at once (a power loss then) and after a later
-// sync of the queue.
+// and its commit failed) or still queued (the restore was not taken). The restore is tried again from the tick until
+// saved and synced: the flash ends with the old record, at once (a power loss then) and after a later sync of the
+// queue.
 static void apply_restore_fails_(int how){
   apply_with_check_running_(160000); f.upd_pref.queue=true;
   CHECK(apply_unit());
@@ -946,8 +946,8 @@ TEST(apply_refused_while_restore_pending){
   apply_cleanup_();
 }
 // Every software restart (a restart by hand, an upload, apply_unit) runs on_shutdown, shutdown() of plug_ext.h, whose
-// final sync writes every queued record: with the restore pending it is tried there first, so that sync writes the old
-// record, not a plan still queued, also when the restore's own sync fails.
+// final sync tries every queued record once: with the restore pending it is tried there first, so that sync writes
+// the old record, not a plan still queued, also when the restore's own sync fails.
 TEST(apply_pending_restore_tried_at_shutdown){
   for(int how=0;how<2;how++){
     apply_restore_fails_(how);
