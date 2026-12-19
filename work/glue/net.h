@@ -222,6 +222,7 @@ inline void net_tick_(uint64_t now) {
   bool clock_ok = clock_valid() && p.sched.clock == plogic::ClockState::SYNCED;
   int64_t epoch = epoch_now();
   uint8_t used_before = p.net_budget.incident_used;
+  bool modem_seen = p.net.modem_alerted;
   plogic::NetAct a = p.net.round(r, now, epoch, clock_ok, id(net_permit).state, net_blocked_(), p.net_budget);
   if (used_before && !p.net_budget.incident_used) net_budget_save_(false);  // rearmed
   char buf[200];
@@ -240,7 +241,12 @@ inline void net_tick_(uint64_t now) {
       alert("network back", "The probes through the modem answer again");
       break;
     case plogic::NetAct::REFUSED:
-      snprintf(buf, sizeof(buf), "Modem not answering for 10 min, no power cycle: %s", p.net.refused);
+      // A refusal in the first failed round replaces the "modem not answering" alert: the incident is counted here.
+      if (!modem_seen && p.net.modem_alerted) {
+        p.cnt.net_lost++;
+        cnt_save_();
+      }
+      snprintf(buf, sizeof(buf), "Modem not answering, no power cycle: %s", p.net.refused);
       alert("modem cycle refused", buf);
       break;
     case plogic::NetAct::LOCKOUT:

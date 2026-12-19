@@ -38,6 +38,8 @@ static const uint32_t AUTH_TIMEOUT_MS = 30000;
 static const uint32_t AUTH_POLL_MS = 100;
 static const uint32_t READ_TIMEOUT_MS = 200;
 static const size_t MAX_LINE_LEN = 256;
+// A session with no input byte for 10 min ends (a client gone without closing holds the only console otherwise).
+static const uint32_t IDLE_EXIT_MS = 600000;
 
 const SSHConsole::ConsoleCommand SSHConsole::COMMANDS_[] = {
     {"help", "List the console commands", &SSHConsole::cmd_help},
@@ -96,8 +98,15 @@ void SSHConsole::setup() {
 
 void SSHConsole::loop() {
   // Restart: the answer first ("restarting" or the refusal), the restart 300 ms later, asked again then (a storage
-  // fault that came in between still refuses it, logged).
-  if (this->restart_due_ && millis() - this->restart_at_ >= 300) {
+  // fault that came in between still refuses it, logged). A relay request posted to the loop (an OFF, or a toggle,
+  // which is posted as a start and can switch off) is done first: the restart waits for the next loop, so the restart
+  // cannot keep the relay state the request ends.
+  auto waiting = [](const std::atomic<Phase> &ph) {
+    Phase p = ph.load();
+    return p == Phase::PHASE_POSTED || p == Phase::PHASE_LEFT;
+  };
+  if (this->restart_due_ && millis() - this->restart_at_ >= 300 && !waiting(this->relay_stop_.phase) &&
+      !waiting(this->relay_start_.phase)) {
     this->restart_due_ = false;
     this->restart_request_(true);
   }
@@ -339,7 +348,8 @@ void SSHConsole::console_loop_(ssh_channel channel) {
   this->write_("\r\nESPHome SSH console\r\n");
   this->write_(this->prompt_.c_str());
 
-  while (true) {
+  uint32_t last_byte = millis();  // prompts and empty reads are no input
+  while (millis() - last_byte < IDLE_EXIT_MS) {
     char c;
     int n = ssh_channel_read_timeout(channel, &c, 1, 0, READ_TIMEOUT_MS);
     if (n == SSH_ERROR) {
@@ -354,6 +364,7 @@ void SSHConsole::console_loop_(ssh_channel channel) {
       continue;
     }
 
+    last_byte = millis();
     if (c == '\r' || c == '\n') {
       if (c == '\n' && last_was_cr) {
         last_was_cr = false;

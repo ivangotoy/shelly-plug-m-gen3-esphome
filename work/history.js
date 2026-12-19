@@ -6,6 +6,8 @@
 // without energy data reads "no data", or "cleared" with the reason when the last clear of the minute log dropped it
 // (it is in that clear's mask).
 // Hour bars are labelled in UTC (a local label repeats in the autumn DST hour); days and months are local dates.
+// Each bar chart links a CSV of its rows (hour keys as UTC ISO time, days and months local; an empty cell is no data;
+// flags as in the answer: 1 missing, 2 partial, 4 calibration or baseline change; newest 1 for the last bucket).
 (() => {
   const page = document.getElementById("plug-history");
   const box = page || document.createElement("section");
@@ -23,7 +25,7 @@
     return '<h3 style="font-size:1em;margin:12px 0 4px">' + title + (extra ? ": " + extra : "") + "</h3>";
   }
 
-  function bars(el, title, items, label) {
+  function bars(el, title, items, label, series) {
     const known = items.filter((b) => b.kwh !== null);
     const totK = known.reduce((a, b) => a + b.kwh, 0);
     const totE = known.reduce((a, b) => a + b.eur, 0);
@@ -49,8 +51,17 @@
       }
     });
     svg += '<text x="2" y="10" font-size="10" fill="currentColor">' + max.toFixed(3) + " kWh</text>";
+    const rows = items.map((b, i) => {
+      const t = series === "hour" ? new Date(b.k * 3600000).toISOString() :
+        series === "day" ? new Date(b.k * 86400000).toISOString().slice(0, 10) :
+        Math.floor(b.k / 12) + "-" + pad2(b.k % 12 + 1);
+      const n = (v) => v == null ? "" : v.toFixed(4);
+      return [t, n(b.kwh), n(b.eur), b.f, Number(i === items.length - 1)].join(",");
+    });
+    const csv = [series === "hour" ? "utc,kwh,eur,flags,newest" : "local,kwh,eur,flags,newest", ...rows].join("\r\n");
+    const link = '<a download="plug-' + series + '.csv" href="data:text/csv;charset=utf-8,' + encodeURIComponent(csv) + '">CSV</a>';
     el.innerHTML = head(title, totK.toFixed(3) + " kWh, " + totE.toFixed(2) + " EUR" + (miss ? ", " + miss + " without data" : "")) +
-      '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img">' + svg + "</svg>";
+      '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img">' + svg + "</svg>" + link;
   }
 
   // Power line: one point per 10 s bin, broken at missing bins. Signed axis (negative watts below the zero line);
@@ -144,15 +155,15 @@
     await one("power", (d) => power(document.getElementById("hist-power"), d));
     await one("hour", (d) => {
       bars(document.getElementById("hist-hour"), "Last 48 hours (UTC hours)", d.items,
-        (b) => pad2(new Date(b.k * 3600000).getUTCHours()) + ":00 UTC");
+        (b) => pad2(new Date(b.k * 3600000).getUTCHours()) + ":00 UTC", "hour");
       h = d;
     });
     await one("day", (d) => bars(document.getElementById("hist-day"), "Last 62 days", d.items, (b) => {
       const t = new Date(b.k * 86400000);
       return pad2(t.getUTCDate()) + "." + pad2(t.getUTCMonth() + 1);
-    }));
+    }, "day"));
     await one("month", (d) => bars(document.getElementById("hist-month"), "Last 24 months", d.items,
-      (b) => pad2((b.k % 12) + 1) + "." + Math.floor(b.k / 12)));
+      (b) => pad2((b.k % 12) + 1) + "." + Math.floor(b.k / 12), "month"));
     if (failed.length) msg.textContent = "History not available: " + failed.join(", ");
     else msg.textContent = h.items.length ? "" : "No history yet: it starts once the time is valid.";
   }

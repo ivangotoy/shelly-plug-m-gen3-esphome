@@ -64,7 +64,7 @@ inline std::string state_json_() {
   auto &p = P();
   uint64_t now = now_ms();
   std::string o;
-  o.reserve(1300);
+  o.reserve(1450);  // the longest answer so far plus current_run (about 150 B)
   char b[96];
   o += '{';
   json_str_(o, "unit", U().name);
@@ -91,6 +91,8 @@ inline std::string state_json_() {
   json_bool_(o, "pending_start", p.ctrl.pending_start());
   json_off_in_(o, p.ctrl, now);
   char rcpt[256];
+  plogic::current_run_json(p.receipt, p.acct, now, rcpt, sizeof(rcpt));
+  o += rcpt;
   plogic::receipt_json(p.receipt, rcpt, sizeof(rcpt));
   o += rcpt;
   char names[64];

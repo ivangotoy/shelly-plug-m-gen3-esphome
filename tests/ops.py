@@ -194,6 +194,10 @@ expect("per-target absence",'job="shelly-plug-m-gen3"' in expr and "unless" in e
 r=next(r for g in rules["groups"] for r in g["rules"] if r["alert"]=="ShellyPlugCheckpointStale")
 import re
 limit=int(re.search(r"> (\d+)$",r["expr"])[1])
+mem=[r for g in rules["groups"] for r in g["rules"] if r.get("alert")=="ShellyPlugMemoryLow"]
+floors=[("Free heap",49152),("Largest free block",32768),("Lowest task stack",1024)]
+expect("memory_warning",len(mem)==1 and mem[0].get("for")=="2m" and
+       all('name="%s"} < %d)' % item in mem[0]["expr"] for item in floors))
 expect("idle_checkpoint",1199<=limit<1260 and r.get("for")=="1m")
 print("failed",len(bad))
 raise SystemExit(bool(bad))

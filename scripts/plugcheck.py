@@ -122,6 +122,7 @@ def metrics(path):
     lines = [x for x in text.split("\n") if x and not x.startswith("#")]
     if not lines or lines[-1] != "esphome_scrape_complete 1":
         fail("metrics: incomplete scrape (no end marker)")
+    series = set()
     seen = {}
     for ln in lines:
         m = SAMPLE.match(ln)
@@ -133,6 +134,8 @@ def metrics(path):
             for lm in LABEL.finditer(m.group(3)):
                 if lm.start() != pos:
                     fail("metrics: malformed labels")
+                if lm.group(1) in labels:
+                    fail("metrics: duplicate label")
                 labels[lm.group(1)] = lm.group(2)
                 pos = lm.end()
             if pos != len(m.group(3)):
@@ -141,6 +144,10 @@ def metrics(path):
             v = float(m.group(4))
         except ValueError:
             fail("metrics: value not a number")
+        key = (m.group(1), tuple(sorted(labels.items())))
+        if key in series:
+            fail("metrics: duplicate series")
+        series.add(key)
         seen[(m.group(1), labels.get("name"))] = v
     for fam, name in REQUIRED:
         v = seen.get((fam, name))
@@ -181,6 +188,16 @@ def receipt(path, pairs):
             r = json.load(f)
     except (OSError, ValueError):
         r = {}
+    # A new upload keeps only what build.sh wrote; a new verification drops the outcomes of an earlier one (recovery=yes
+    # is the mark of this upload's recovery transfer and stays).
+    if "phase=start" in pairs:
+        build = ("revision", "image_sha256", "image_bytes", "elf", "esphome_image")
+        r = {k: r[k] for k in build if k in r}
+    elif "phase=verify" in pairs:
+        for k in ("verify", "boot", "slot", "why"):
+            r.pop(k, None)
+        if r.get("recovery") != "yes":
+            r.pop("recovery", None)
     for p in pairs:
         k, sep, v = p.partition("=")
         if not sep or not re.fullmatch(r"[a-z][a-z0-9_]*", k):

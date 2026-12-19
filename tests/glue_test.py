@@ -152,7 +152,8 @@ void save_checkpoint_(){}
 void publish_relay_(){}
 void log_last_(){}
 std::vector<std::string> alert_titles;
-void alert(const char*t,const char*){alert_titles.push_back(t);}
+std::string last_alert_body;
+void alert(const char*t,const char*m){alert_titles.push_back(t); last_alert_body=m;}
 namespace wifi {
 struct WiFiAP {std::string password; void set_password(const char* p){password=p;}};
 struct Wi {bool is_connected(){return true;} WiFiAP ap{"fleet-ap-pass"};
@@ -244,8 +245,9 @@ struct Pin {int closes=0;void turn_on(){closes++; gpio_set_level(GPIO_NUM_0,1);}
 struct ESPPreferenceObject {
   Record queued{},disk{};
   bool save(const Record* r){queued=*r; return true;}
-  bool sync(){return false;}
-  bool load(Record* r){*r=disk; return true;}
+  int commits=0, bad_reads=0;
+  bool sync(){if(commits<=0) return false; --commits; disk=queued; return true;}
+  bool load(Record* r){if(bad_reads){--bad_reads; return false;} *r=disk; return true;}
   void global_flush(){disk=queued;}
 };
 using TaskHandle_t=void*;
@@ -711,11 +713,50 @@ TEST(trip_trace_route){
 }
 TEST(import_off_grid){CHECK(number_check(86399.95f,1,86400,1)!=nullptr);}
 TEST(import_below_zero){CHECK(number_check(-0.0000005f,0,1,.00001f)!=nullptr);}
+TEST(committed_but_unreadable){
+  for(int writes : {2,1}){
+    Controller k; DevIo io; io.ready=true; relay_out.closes=0;
+    k.rec=Controller::blank(); k.rec.reserved=RF_MANUAL_STOP;
+    io.pref.disk=io.durable=k.rec;
+    io.pref.commits=writes; io.pref.bad_reads=1;
+    auto d=k.request(true,Source::USER,20000,{},io);
+    CHECK(!d.accepted && d.reason==Reason::SAVE_FAILED && !k.cmd && !relay_out.closes);
+    CHECK(k.store_fault()==(writes==1));
+    if(writes==1){io.pref.commits=1; k.tick(40000,{},io);}
+    Controller fresh; MockIo pins;
+    fresh.rec=io.pref.disk;
+    CHECK(fresh.rec.version==RECORD_VERSION);
+    fresh.boot(BootKind::POWER_ON,fresh.rec.wanted!=0,0,{},pins);
+    fresh.tick(15000,{},pins);
+    CHECK(!fresh.cmd && !pins.pin_on);
+    CHECK(!k.store_fault() && !io.pref.disk.wanted && (io.pref.disk.reserved&RF_MANUAL_STOP));
+  }
+  // A running relay whose permissive save (timed OFF) and put-back both fail stays on: the fault shows and the retry
+  // tick writes the record.
+  Controller k; DevIo io; io.ready=true;
+  k.rec=Controller::blank(); k.rec.wanted=1; k.cmd=true; io.pref.disk=io.durable=k.rec;
+  gpio_set_level(GPIO_NUM_0,1);
+  CHECK(k.start_timer(false,60000,20000,io).reason==Reason::SAVE_FAILED && k.cmd && g0.reg==1 && k.store_fault());
+  io.pref.commits=1; k.tick(40000,{},io);
+  CHECK(k.cmd && g0.reg==1 && !k.store_fault() && io.pref.disk.wanted==1);
+}
 TEST(trip_candidate_leak){
   Controller k; DevIo io; io.ready=true; relay_out.closes=0;
   auto result=k.request(true,Source::USER,20000,{},io);
   io.pref.global_flush();
   CHECK(!result.accepted && relay_out.closes==0 && !io.pref.disk.wanted);
+}
+TEST(net_observe_only_counts_first_failure){
+  f=Fixture{}; net_mode_idx=2; net_permit.state=0; alert_titles.clear();
+  auto &np=npinger();
+  for(uint64_t ms : {330000u,360000u}){
+    np.running=true; np.idx=4; np.ok[0]=true;
+    np.ok[1]=np.ok[2]=np.ok[3]=false;
+    net_tick_(ms);
+  }
+  CHECK(f.cnt.net_lost==1 && f.io.pin_off==0 && alert_titles.size()==1);
+  CHECK(last_alert_body.find("10 min")==std::string::npos);
+  net_permit.state=1;
 }
 TEST(no_open_after_failed_sync){
   Probe trace; trace.arm();
@@ -1265,6 +1306,33 @@ TEST(SSH_host_key_written_only_with_nvs_room){
   stats_rc=ESP_OK; stats_avail=1000;
 }
 }
+namespace shell_idle {
+using ssh_channel=int;
+constexpr int MAX_LINE_LEN=256, READ_TIMEOUT_MS=200, SSH_ERROR=-1;
+constexpr uint32_t IDLE_EXIT_MS=600000;
+uint32_t t, reads;
+uint32_t millis(){return t;}
+bool ssh_channel_is_open(int){return true;}
+bool ssh_channel_is_eof(int){return false;}
+int ssh_channel_read_timeout(int, char *c, int, int, int ms){
+  t+=ms;
+  if(++reads==2000){*c='a'; return 1;}
+  if(reads>5500) return SSH_ERROR;
+  return reads%2 ? -2 : 0;
+}
+struct SSHConsole {
+  std::string prompt_;
+  bool write_(const char *, size_t=0){return true;}
+  void run_line_(char *){}
+  void console_loop_(ssh_channel);
+};
+''' + extract_ssh("void SSHConsole::console_loop_(") + r'''
+TEST(SSH_idle_releases_session){
+  t=UINT32_MAX-100000; reads=0;
+  SSHConsole c; c.console_loop_(0);
+  CHECK(reads==5000);
+}
+}
 // The SSH restart, relay and led commands: the real loop(), the request handshake (claim_, answered_, await_) and the
 // commands with the command state of ssh_console.h, a fake clock and a fake task delay that can run a step of the
 // main loop. The console answers from the loop's answer to its own request only, and "withdrawn" means the request
@@ -1481,6 +1549,38 @@ TEST(SSH_relay_start_claimed_at_the_timeout_is_outcome_unknown){
   CHECK(has(third,"relay: off\r\n") && actions==std::vector<int>{1,2});
   reset_relay();
 }
+// A toggle that switches off is posted as a start: a due restart waits for it as well.
+TEST(SSH_toggle_off_before_due_restart){
+  reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
+  c.relay_->state=true;
+  on_delay=[&]{c.loop();};
+  run(c);
+  CHECK(asks==1 && !restarts);
+  now+=310;
+  int restarts_at_toggle=-1;
+  on_relay=[&]{restarts_at_toggle=restarts;};
+  relay(c,"toggle");
+  CHECK(restarts_at_toggle==0 && !c.relay_->state);
+  c.loop();
+  CHECK(restarts==1);
+  on_relay=nullptr;
+  reset_relay();
+}
+TEST(SSH_stop_before_due_restart){
+  reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
+  c.relay_->state=true;
+  on_delay=[&]{c.loop();};
+  run(c);
+  CHECK(asks==1 && !restarts);
+  now+=299; c.loop();
+  CHECK(!restarts);
+  now+=11;
+  relay(c,"off");
+  CHECK(!c.relay_->state && !restarts && actions==std::vector<int>{0});
+  c.loop();
+  CHECK(restarts==1);
+  reset_relay();
+}
 // An earlier command of the session that timed out is done by the loop in the same step: its answer is no answer to
 // the restart.
 TEST(SSH_restart_waits_for_the_loop_answer_not_another_command){
@@ -1687,6 +1787,42 @@ bool closed=false;
 void httpd_sess_trigger_close(int,int){closed=true;}
 int httpd_resp_send_chunk(Http*,const char*,size_t n){return n?0:-1;}
 ''' + extract_prom("class ChunkStream :") + r'''
+namespace sensor_rows {
+#define ESPHOME_F(x) x
+using ProgmemStr=const char *;
+struct AsyncResponseStream {std::string s; void print(const char *p){s+=p;}};
+struct EntityBase {};
+namespace sensor {
+struct Sensor: EntityBase {
+  float state=1; bool is_internal(){return false;}
+  int get_accuracy_decimals(){return 0;}
+  std::string get_unit_of_measurement_ref(){return "W";}
+};
+}
+constexpr int VALUE_ACCURACY_MAX_LEN=32;
+void value_accuracy_to_buf(char *b,float v,int){snprintf(b,32,"%.0f",v);}
+struct PrometheusHandler {
+  bool include_internal_=false;
+  using A=AsyncResponseStream;
+  void add_area_label_(A*s,std::string&){s->print("\",area=\"a");}
+  void add_node_label_(A*s,std::string&){s->print("\",node=\"n");}
+  void add_friendly_name_label_(A*s,std::string&){s->print("\",friendly_name=\"f");}
+  void print_relabel_id_(A*s,EntityBase*){s->print("p");}
+  void print_relabel_name_(A*s,EntityBase*){s->print("Power");}
+  void print_metric_labels_(A*,ProgmemStr,EntityBase*,std::string&,std::string&,std::string&);
+  void sensor_row_(A*,sensor::Sensor*,std::string&,std::string&,std::string&);
+};
+''' + extract_prom("void PrometheusHandler::print_metric_labels_(") + extract_prom("void PrometheusHandler::sensor_row_(") + r'''
+TEST(sensor_wire_equivalence){
+  PrometheusHandler h; sensor::Sensor p; AsyncResponseStream a; std::string x;
+  h.sensor_row_(&a,&p,x,x,x); p.state=NAN; h.sensor_row_(&a,&p,x,x,x);
+  const std::string l="{id=\"p\",area=\"a\",node=\"n\",friendly_name=\"f\",name=\"Power\"";
+  const std::string want="esphome_sensor_failed"+l+"} 0\nesphome_sensor_value"+l+",unit=\"W\"} 1\n"
+                         "esphome_sensor_failed"+l+"} 1\n";
+  CHECK(a.s==want);
+}
+#undef ESPHOME_F
+}
 TEST(metrics_end_chunk){
   AsyncWebServerRequest r{"/metrics"}; ChunkStream s(&r); s.content_="a 1\n"; s.finish();
   CHECK(closed);

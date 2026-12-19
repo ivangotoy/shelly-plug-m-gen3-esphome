@@ -39,6 +39,7 @@ struct Plug {
   plogic::Controller ctrl;
   plogic::Inputs in;
   plogic::Protection prot;
+  plogic::Accounting acct;
   plogic::RunReceipt receipt;
   plogic::Upd upd_now;
   struct Diag {

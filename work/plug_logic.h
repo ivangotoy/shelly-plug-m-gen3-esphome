@@ -491,7 +491,7 @@ class Controller {
   uint64_t kept_deadline{0};
   BootKind boot_kind{BootKind::POWER_ON};
   bool boot_interrupted{false};  // the record said a timed run or a power cycle was running at the reset
-  bool user_acted{false};     // a deliberate request was made in this boot
+  bool user_acted{false};     // a deliberate request was accepted in this boot
   uint32_t save_failures{0};
   bool dirty{false};          // the record in RAM is not saved yet: a protective change whose save failed
   uint64_t retry_ms{0};
@@ -566,10 +566,13 @@ class Controller {
     this->dirty = true;
     return false;
   }
-  // Saves a permissive change before it takes effect: on failure the old record stays.
+  // Saves a permissive change before it takes effect: on failure the old record stays and is saved again.
   bool commit_(const Record &next, Io &io) {
     if (!io.save(next)) {
       this->save_failures++;
+      // The write may have reached flash before its read-back failed: the record before it is written again now; when
+      // that fails too, the storage fault shows it and tick() retries it. The relay is not touched.
+      this->dirty = !io.save(this->rec);
       return false;
     }
     this->rec = next;
@@ -686,8 +689,9 @@ class Controller {
   }
 
   Decision request(bool on, Source src, uint64_t now, const Ctx &c, Io &io) {
-    if (deliberate(src)) this->user_acted = true;
-    return on ? this->on_(src, now, c, io) : this->off_(src, now, c, io, false);
+    Decision d = on ? this->on_(src, now, c, io) : this->off_(src, now, c, io, false);
+    if (d.accepted && deliberate(src)) this->user_acted = true;
+    return d;
   }
 
   // Short button press: toggles; while off with any ON pending (power-on ON, timed ON, power cycle return,
@@ -1253,7 +1257,7 @@ struct LoadAbsent {
       this->alerted = false;
       return false;
     }
-    if (now - on_since < 60000) return false;
+    if (now < on_since || now - on_since < 60000) return false;
     if (!this->counting || now - this->last > FRAME_FRESH_MS) {
       this->counting = true;
       this->since = now;
@@ -1720,6 +1724,21 @@ inline int receipt_json(const RunReceipt &r, char *b, size_t n) {
                   "\"cost_partial\":%s,\"partial\":%s,\"end\":\"%s\",\"decision\":%u},",
                   (unsigned) l.elapsed_s, (double) l.pulses / PULSES_PER_KWH, l.cost, (double) l.unpriced / PULSES_PER_KWH,
                   l.unpriced ? "true" : "false", l.partial ? "true" : "false", source_name(l.end), (unsigned) l.decision);
+}
+
+// "current_run" of /state.json: the run in progress, from the same snapshots at its start as last_run (energy and cost
+// up to the newest meter reading; past energy is never priced at the current price), null with no run or after a
+// counter step back.
+inline int current_run_json(const RunReceipt &r, const Accounting &a, uint64_t now, char *b, size_t n) {
+  if (!r.running || now < r.t0 || a.c.pulses < r.p0 || a.x.unpriced < r.u0 || !std::isfinite(a.c.cost - r.c0)) {
+    return snprintf(b, n, "\"current_run\":null,");
+  }
+  uint64_t u = a.x.unpriced - r.u0;
+  return snprintf(b, n,
+                  "\"current_run\":{\"elapsed_s\":%u,\"kwh\":%.3f,\"cost_eur\":%.3f,\"unpriced_kwh\":%.3f,"
+                  "\"cost_partial\":%s,\"partial\":%s},",
+                  (unsigned) ((now - r.t0) / 1000), (double) (a.c.pulses - r.p0) / PULSES_PER_KWH, a.c.cost - r.c0,
+                  (double) u / PULSES_PER_KWH, u ? "true" : "false", r.start_partial ? "true" : "false");
 }
 
 // Old globals of the energy, cost and runtime totals.
@@ -2736,7 +2755,7 @@ struct AlertQueue {
 // so the name is matched at its end.
 inline int alert_priority(const char *title, bool trip) {
   if (trip) return 8;
-  static const char *const STORAGE[] = {"relay record lost", "checkpoint parts differ"};
+  static const char *const STORAGE[] = {"relay record lost", "checkpoint parts differ", "calibration rejected"};
   size_t n = strlen(title);
   for (const char *s : STORAGE) {
     size_t m = strlen(s);
@@ -3394,7 +3413,7 @@ struct RunMin {
   uint64_t last{0};   // last frame of the run
   bool broken{false};  // a hole after the grace
   void frame(bool relay_on, uint64_t on_since, float w, uint64_t now) {
-    if (!relay_on) return;
+    if (!relay_on || now < on_since) return;
     if (!this->active) {
       this->active = true;
       this->alerted = false;

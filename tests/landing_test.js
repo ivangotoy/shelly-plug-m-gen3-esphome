@@ -34,6 +34,20 @@ function page() {
 }
 
 async function main() {
+  const live = page();
+  live.pending[0].ok(answer({ ...state(true, 2), current_run: { elapsed_s: 65, kwh: 0.12,
+    cost_eur: 0.014, partial: true, cost_partial: true, unpriced_kwh: 0.01 } }));
+  await flush();
+  const running = live.get("current").textContent;
+  check("current_partial", running === "1 min 5 s, about 0.120 kWh, about 0.014 EUR + " +
+    "0.010 kWh without price, started before the restart", running);
+  // An older firmware without current_run while on, and the relay off.
+  for (const [on, want] of [[true, "unknown"], [false, "none"]]) {
+    const q = page();
+    q.pending[0].ok(answer(state(on, 2)));
+    await flush();
+    check("current_" + want, q.get("current").textContent === want, q.get("current").textContent);
+  }
   // An answer slower than the 5 s poll: the next poll does not start a second read, the answer is shown.
   let p = page();
   p.poll();
@@ -52,7 +66,7 @@ async function main() {
   p.get("on").click();
   await flush();
   const nonce = p.pending.find((x) => x.url.includes("nonce?"));
-  nonce.ok(answer({ ok: true, nonce: "0000000000000001" }));
+  nonce.ok(answer({ ok: true, boot: "abcd", nonce: "0000000000000001" }));
   await flush();
   p.pending.find((x) => x.url.includes("confirm?")).ok(answer({ ok: true, decision: 7 }));
   await flush();
@@ -76,7 +90,7 @@ async function main() {
     await flush();
     q.get("on").click();
     await flush();
-    q.pending[1].ok(answer({ ok: true, nonce: "0000000000000001" }));
+    q.pending[1].ok(answer({ ok: true, boot: "abcd", nonce: "0000000000000001" }));
     await flush();
     settle(q.pending[2], confirm);
     await flush();
@@ -233,6 +247,10 @@ async function main() {
     await flush();
     return { t: n.get("msg").textContent, posts: posts(n) };
   };
+  for (const boot of ["ef01", undefined]) {
+    const r = await nonceText(answer({ ok: true, nonce: "0000000000000001", rev: 1, boot }));
+    check("landing_changed_or_missing_boot_" + boot, r.posts === 0 && r.t.includes("boot"), r.t);
+  }
   const nonceBad = [];
   for (const s of [502, 504, 503, 401]) {
     const r = await nonceText({ ok: false, status: s, json: noJson });

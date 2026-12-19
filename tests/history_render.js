@@ -45,6 +45,13 @@ const settle = (f) => setImmediate(() => setImmediate(f));
 new Function(src)();
 setImmediate(() => {
   const pw = el("hist-power").innerHTML, hr = el("hist-hour").innerHTML;
+  const csv = (s) => decodeURIComponent((el("hist-" + s).innerHTML.match(/charset=utf-8,([^"]*)"/) || [,""])[1]);
+  check("csv_fold_gap", csv("hour") === "utc,kwh,eur,flags,newest\r\n" +
+    "2026-10-25T00:00:00.000Z,0.1000,0.0100,0,0\r\n" +
+    "2026-10-25T01:00:00.000Z,0.2000,0.0200,0,0\r\n" +
+    "2026-10-25T02:00:00.000Z,,,1,1", csv("hour"));
+  check("csv_day_month", csv("day").endsWith("2024-10-04,1.5000,0.2000,2,1") &&
+    csv("month").endsWith("2026-10,30.0000,4.0000,0,1"), csv("day"));
   const ys = [...pw.matchAll(/[ML]([\d.]+) ([\d.]+)/g)].map((m) => Number(m[2]));
   const zero = Number((pw.match(/y1="([\d.]+)"/) || [])[1]);
   check("history_power_negative_below_zero_line", ys.length === 4 && ys[1] > zero && ys[0] < zero,

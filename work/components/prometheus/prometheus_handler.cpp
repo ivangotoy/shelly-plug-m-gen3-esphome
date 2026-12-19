@@ -357,42 +357,20 @@ void PrometheusHandler::sensor_row_(AsyncResponseStream *stream, sensor::Sensor 
                                     std::string &node, std::string &friendly_name) {
   if (obj->is_internal() && !this->include_internal_)
     return;
-  if (!std::isnan(obj->state)) {
-    // We have a valid value, output this value
-    stream->print(ESPHOME_F("esphome_sensor_failed{id=\""));
-    this->print_relabel_id_(stream, obj);
-    add_area_label_(stream, area);
-    add_node_label_(stream, node);
-    add_friendly_name_label_(stream, friendly_name);
-    stream->print(ESPHOME_F("\",name=\""));
-    this->print_relabel_name_(stream, obj);
-    stream->print(ESPHOME_F("\"} 0\n"));
-    // Data itself
-    stream->print(ESPHOME_F("esphome_sensor_value{id=\""));
-    this->print_relabel_id_(stream, obj);
-    add_area_label_(stream, area);
-    add_node_label_(stream, node);
-    add_friendly_name_label_(stream, friendly_name);
-    stream->print(ESPHOME_F("\",name=\""));
-    this->print_relabel_name_(stream, obj);
-    stream->print(ESPHOME_F("\",unit=\""));
-    stream->print(obj->get_unit_of_measurement_ref().c_str());
-    stream->print(ESPHOME_F("\"} "));
-    char value_buf[VALUE_ACCURACY_MAX_LEN];
-    value_accuracy_to_buf(value_buf, obj->state, obj->get_accuracy_decimals());
-    stream->print(value_buf);
-    stream->print(ESPHOME_F("\n"));
-  } else {
-    // Invalid state
-    stream->print(ESPHOME_F("esphome_sensor_failed{id=\""));
-    this->print_relabel_id_(stream, obj);
-    add_area_label_(stream, area);
-    add_node_label_(stream, node);
-    add_friendly_name_label_(stream, friendly_name);
-    stream->print(ESPHOME_F("\",name=\""));
-    this->print_relabel_name_(stream, obj);
+  print_metric_labels_(stream, ESPHOME_F("esphome_sensor_failed"), obj, area, node, friendly_name);
+  if (std::isnan(obj->state)) {
     stream->print(ESPHOME_F("\"} 1\n"));
+    return;
   }
+  stream->print(ESPHOME_F("\"} 0\n"));
+  print_metric_labels_(stream, ESPHOME_F("esphome_sensor_value"), obj, area, node, friendly_name);
+  stream->print(ESPHOME_F("\",unit=\""));
+  stream->print(obj->get_unit_of_measurement_ref().c_str());
+  stream->print(ESPHOME_F("\"} "));
+  char value_buf[VALUE_ACCURACY_MAX_LEN];
+  value_accuracy_to_buf(value_buf, obj->state, obj->get_accuracy_decimals());
+  stream->print(value_buf);
+  stream->print(ESPHOME_F("\n"));
 }
 #endif
 

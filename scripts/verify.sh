@@ -38,11 +38,15 @@ CHK() { python3 -I "$R/scripts/plugcheck.py" "$@"; }
 MAC="$(uget mac)" || exit 1
 # The receipt of the upload this run checks, before anything is asked of the plug or written to the receipt.
 rfile="$OUT/receipt.json"
+t="$(CHK field "$rfile" transfer)" || t=""
+if [ "$t" = not_started ]; then
+  echo "FAIL: no transfer recorded in the receipt (transfer $t)"
+  exit 1
+fi
 for kv in "unit=$UNIT" "upload_sha256=$sha" "upload_elf=$elf"; do
   v="$(CHK field "$rfile" "${kv%%=*}")" || v=""
   [ "$v" = "${kv#*=}" ] || { echo "FAIL: missing or mismatched upload receipt (${kv%%=*})"; exit 1; }
 done
-t="$(CHK field "$rfile" transfer)" || t=""
 case "$t" in
   committed) ;;
   started_unknown) ROLLBACK=0 ;;  # the end acknowledgement was lost: read only, never a rollback

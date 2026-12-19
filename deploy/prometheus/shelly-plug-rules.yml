@@ -46,6 +46,18 @@ groups:
         annotations:
           summary: "{{ $labels.unit_id }}: expected unit has no scrape target"
 
+      # Low memory or stack (the published diagnostics; the stack minimum holds for the boot): one alert per series.
+      - alert: ShellyPlugMemoryLow
+        expr: >
+          (esphome_sensor_value{job="shelly-plug-m-gen3",name="Free heap"} < 49152)
+          or (esphome_sensor_value{job="shelly-plug-m-gen3",name="Largest free block"} < 32768)
+          or (esphome_sensor_value{job="shelly-plug-m-gen3",name="Lowest task stack"} < 1024)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} low {{ $labels.name }} ({{ $value }} B)"
+
       - alert: ShellyPlugTripLatched
         expr: esphome_binary_sensor_value{job="shelly-plug-m-gen3",name="Trip latched"} == 1
         for: 10m

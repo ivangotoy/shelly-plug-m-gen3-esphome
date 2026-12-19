@@ -32,7 +32,12 @@ lock_run  # before the image is read: build.sh replaces out/ under the same lock
 mkdir -p "$OUT"
 receipt transfer=not_started pre_slot=unknown phase=start  # a run that stops early leaves no committed receipt behind
 IMGF="${FILE:-out/firmware.ota.bin}"
-case "$(realpath -m "$IMGF")" in "$R"/*) ;; *) echo "$IMGF is not inside the repo"; exit 2 ;; esac
+# One in-tree relative name for the checks and the container (the repository is /config there), also for an absolute --file.
+resolved="$(realpath -m -- "$IMGF")"
+case "$resolved" in
+  "$R"/*) IMGF="${resolved#"$R"/}" ;;
+  *) echo "$IMGF is not inside the repo"; exit 2 ;;
+esac
 test -s "$IMGF" || { echo "$IMGF is missing or empty (scripts/build.sh)"; exit 1; }
 info="$(python3 -I scripts/plugcheck.py image "$IMGF")" || { echo "FAIL: $info"; exit 1; }
 read -r sha size elf <<< "$info"

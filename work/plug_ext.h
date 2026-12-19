@@ -2009,8 +2009,8 @@ inline int nonce_issue_(uint32_t rev, std::string &out) {
   }
   uint64_t rnd = ((uint64_t) esp_random() << 32) | esp_random();
   uint64_t n = p.nonce.issue(rnd, p.boot_id, cur, p.ctrl.cmd, now_ms());
-  snprintf(b, sizeof(b), "{\"ok\":true,\"nonce\":\"%016" PRIx64 "\",\"action\":\"on\",\"rev\":%u,\"ttl_s\":60}", n,
-           (unsigned) cur);
+  snprintf(b, sizeof(b), "{\"ok\":true,\"nonce\":\"%016" PRIx64 "\",\"action\":\"on\",\"rev\":%u,"
+           "\"boot\":\"%04x\",\"ttl_s\":60}", n, (unsigned) cur, (unsigned) p.boot_id);
   out = b;
   return 200;
 }
@@ -2278,7 +2278,15 @@ inline void boot() {
   // Records: calibration, appliance health, learned load, counters, network guard, update check.
   p.cal_pref = global_preferences->make_preference<plogic::Cal>(fnv1_hash("plug_cal_v1"), true);
   plogic::Cal cal{};
-  p.cal = (p.cal_pref.load(&cal) && plogic::cal_ok(cal)) ? cal : plogic::cal_default();
+  bool cal_loaded = p.cal_pref.load(&cal);
+  bool cal_valid = cal_loaded && plogic::cal_ok(cal);
+  p.cal = cal_valid ? cal : plogic::cal_default();
+  // A record that loads but is damaged or out of range is told once (a failed load stays silent: a new unit has none).
+  if (cal_loaded && !cal_valid) {
+    ESP_LOGW(PX_TAG, "calibration rejected at boot: defaults in use");
+    alert("calibration rejected", "The saved calibration is damaged or out of range: gains 1 and temperature offset 0 "
+                                  "are in use until it is set again");
+  }
   p.health_pref = global_preferences->make_preference<plogic::HealthState>(fnv1_hash("plug_health_v1"), true);
   plogic::HealthState hs{};
   if (p.health_pref.load(&hs) && plogic::health_ok(hs)) p.health = hs;

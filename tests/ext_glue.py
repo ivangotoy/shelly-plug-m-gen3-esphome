@@ -153,6 +153,19 @@ bool api_key_set(){return key_set;}
     fn("inline void json_off_in_(", sj) + fn("inline void json_num_(", sj) + r'''
 int passed=0, failed=0;
 void check(const char *name, bool ok){printf("%s %s\n", ok?"PASS":"FAIL", name); (ok?passed:failed)++;}
+namespace nonce_test {
+struct Fake {Controller ctrl; NonceBook nonce; uint16_t boot_id=0x0abc;} fake;
+Fake &P(){return fake;}
+Ctx ctx(){return {};}
+uint32_t snap_rev_(){return 2;}
+uint32_t esp_random(){return 1;}
+''' + fn("inline int nonce_issue_(") + r'''
+void run(){
+  std::string s;
+  check("nonce_boot", nonce_issue_(2,s)==200 &&
+        s==R"({"ok":true,"nonce":")"+s.substr(20,16)+R"(","action":"on","rev":2,"boot":"0abc","ttl_s":60})");
+}
+}
 // A boot: RAM state cleared, then the cleanup of staged values left by an earlier boot.
 void prov_boot(){unit=Unit{}; apply_reboot_at_()=0; upd_restore_at_()=0; prov_drop_staged_();}
 std::string cred(Cred c){char b[160]; return cred_value_(c, b, sizeof(b)) ? std::string(b) : "-";}
@@ -345,6 +358,25 @@ void checkpoint_after_failed_nvs_count(){
   if(!(first && skipped)) printf("first %d skipped %d\n", first, skipped);
   check("checkpoint_after_failed_nvs_count", first && skipped);
 }
+void live_receipt(){
+  struct {RunReceipt receipt; Accounting acct;} p{};
+  uint64_t now=66000;
+  p.receipt.observe(true, 1000, p.acct, Source::BOOT, 1, true);
+  p.acct.add(10000, 0.2f);
+  p.acct.add(10000, NAN, false);
+  auto read = [&](){
+    std::string o;
+''' + sj[sj.index("  char rcpt["):sj.index("  char names[",sj.index("  char rcpt["))] + r'''
+    return o;
+  };
+  (void)now;
+  std::string s=read();
+  bool live=s.find("\"current_run\":{\"elapsed_s\":65,\"kwh\":4.206,\"cost_eur\":0.421,\"unpriced_kwh\":2.103,"
+                   "\"cost_partial\":true,\"partial\":true},\"last_run\":null,")==0 &&
+            p.receipt.running && !p.receipt.have;
+  p.receipt.observe(false,67000,p.acct,Source::USER,2);
+  check("live_run_read", live && read().find("\"current_run\":null,")==0 && p.receipt.last.pulses==20000);
+}
 // /state.json "off_in_ms": the next armed OFF of the running relay (auto-off, timed OFF, scheduled stop), 0 when
 // due, null with the relay off (also with a start pending), after a cancel and after a restart.
 struct NullIo : Io {void pin(bool) override {} bool save(const Record &) override {return true;}};
@@ -423,6 +455,16 @@ void frames(float w, uint64_t from, uint64_t to, bool trusted=true){
   for(uint64_t t=from; t<=to; t+=2) frame(w, t * 1000, trusted);
 }
 bool has(const char *part){return text.find(part)!=std::string::npos;}
+void recovery_frame_before_close(){
+  start(5,0,0);
+  lp.on_since=120005;
+  frame(0,120000);
+  bool ignored=!lp.run_min.active && !lp.labs.counting;
+  frames(0,122,178);
+  frames(90,180,244);
+  bool learned=lp.run_min.end(244000,60000,5,lp.learn);
+  check("recovery_frame_before_close", ignored && learned && lp.learn.w[0]==90 && !alerts);
+}
 void expected_load_floor_while_learning(){
   start(5, 0, 0); frames(0, 0, 118); bool before=alerts==0;
   frames(0, 120, 150);
@@ -565,6 +607,25 @@ inline bool save_open(){open_saves++; return true;}
     fn("inline void tick() {") + slot_line + fn("template<int N> inline void load_series_(") + \
     fn("template<int N> inline void copy_series_(") + fn("inline void write_buckets_(") + fn("inline void write_json(") + r'''}
 ''' + fn("inline void cal_store_(") + r'''
+void calibration_boot(){
+  struct {Cal cal; struct {bool found; Cal data;
+    bool load(Cal *out){*out=data; return found;}
+  } cal_pref;} p{};
+  auto boot=[&](){
+    alert_prio=0; logged.clear();
+''' + between("  plogic::Cal cal{};", "  p.health_pref =") + r'''
+  };
+  boot();
+  bool empty=!alert_prio && logged.empty() && p.cal.gp==1;
+  p.cal_pref.found=true; p.cal_pref.data=cal_default();
+  cal_set(p.cal_pref.data,CalField::P,1.05f);
+  boot();
+  bool valid=!alert_prio && logged.empty() && p.cal.gp==1.05f;
+  p.cal_pref.data.check^=1;
+  boot();
+  check("cal_boot_rejected", empty && valid && p.cal.gp==1 && alert_prio==7 &&
+        logged.find("calibration rejected")!=std::string::npos);
+}
 // A calibration change (saved) re-seeds the load steps, clears the minute energy and marks the open buckets B_CAL; a
 // change of the temperature offset only does the same. A failed save changes nothing of that and queues the old
 // record again.
@@ -942,24 +1003,28 @@ int main(){
   prov_staging_room_counts_terminator();
   off_in();
   loadt::expected_load_floor_while_learning();
+  nonce_test::run();
   loadt::expected_load_alarm_gates();
   loadt::expected_load_alert_keeps_learning();
   loadt::expected_load_dip_below_alert_threshold();
   loadt::expected_load_low_appliance_not_learned();
   json_number_members();
   json_number_buffer_edge();
+  histt::calibration_boot();
   histt::first_period_partial();
   histt::period_open_at_clock_loss_partial();
   histt::every_period_open_at_clock_loss_partial();
   histt::clock_loss_partial_only_with_lost_energy();
   histt::boot_after_rebuild();
   histt::history_power_steps();
+  live_receipt();
   histt::history_power_minutes();
   histt::cal_change_resets_history();
   checkpoint_failed_sensor();
   checkpoint_after_failed_nvs_count();
   next_event_text();
   cal();
+  loadt::recovery_frame_before_close();
   load_while_off_priority();
   checkpoint_generation();
   schedule_failed_save();

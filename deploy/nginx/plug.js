@@ -22,12 +22,22 @@ function offText(v) {
 }
 // last_run of the snapshot: the receipt of the last completed run since the plug's restart. Energy and cost are the
 // difference of the meter readings at the ON and the OFF, so they are approximate.
+function energyText(r) {
+  return span(r.elapsed_s) + ", about " + r.kwh.toFixed(3) + " kWh, about " + r.cost_eur.toFixed(3) + " EUR" +
+    (r.cost_partial ? " + " + r.unpriced_kwh.toFixed(3) + " kWh without price" : "");
+}
 function runText(r) {
   if (r === null) return "none since the restart";
   if (!r || typeof r.elapsed_s !== "number") return "unknown";
-  return span(r.elapsed_s) + ", about " + r.kwh.toFixed(3) + " kWh, about " + r.cost_eur.toFixed(3) + " EUR" +
-    (r.cost_partial ? " + " + r.unpriced_kwh.toFixed(3) + " kWh without price" : "") +
-    ", ended by " + r.end + " (#" + r.decision + ")" + (r.partial ? ", started before the restart" : "");
+  return energyText(r) + ", ended by " + r.end + " (#" + r.decision + ")" +
+    (r.partial ? ", started before the restart" : "");
+}
+// The run in progress (relay on); an older firmware without current_run shows "unknown".
+function currentText(s) {
+  if (!s.relay) return "none";
+  const r = s.current_run;
+  if (!r || typeof r.elapsed_s !== "number") return "unknown";
+  return energyText(r) + (r.partial ? ", started before the restart" : "");
 }
 let shown = null;      // the snapshot on screen
 let readSeq = 0;       // newest read started
@@ -52,7 +62,7 @@ function render(s) {
   if (!s || s.unit !== unit) {
     shown = null;
     on.hidden = true;
-    for (const id of ["relay", "off", "run", "power", "voltage", "temperature", "cutoff", "block", "next", "last"]) $(id).textContent = "unknown";
+    for (const id of ["relay", "off", "current", "run", "power", "voltage", "temperature", "cutoff", "block", "next", "last"]) $(id).textContent = "unknown";
     $("unit").textContent = s ? "WRONG UNIT " + s.unit : "unknown";
     return;
   }
@@ -61,6 +71,7 @@ function render(s) {
   $("relay").textContent = s.relay ? "ON" : "OFF";
   $("relay").className = s.relay ? "on" : "off";
   $("off").textContent = offText(s.off_in_ms);
+  $("current").textContent = currentText(s);
   $("run").textContent = runText(s.last_run);
   $("power").textContent = num(s.power_w, 1, "W");
   $("voltage").textContent = num(s.voltage_v, 1, "V");
@@ -138,6 +149,10 @@ async function switchOn() {
     }
     if (typeof n.j.nonce !== "string" || !/^[0-9a-fA-F]{16}$/.test(n.j.nonce)) {
       msg("Not switched on: bad nonce answer. The page shows the current state again.");
+      return;
+    }
+    if (typeof clickedBoot !== "string" || !/^[0-9a-f]{4}$/.test(clickedBoot) || n.j.boot !== clickedBoot) {
+      msg("Not switched on: boot changed or missing. Check the refreshed state.");
       return;
     }
     msg("Switching on...");

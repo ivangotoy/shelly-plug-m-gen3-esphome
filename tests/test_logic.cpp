@@ -2014,6 +2014,28 @@ TEST(sched_catchup_single_latest_or_skipped_after_user) {
   CHECK(u.s.hw_dirty);
 }
 
+TEST(sched_refusal_does_not_override_missed_stop) {
+  Controller k;
+  MockIo io;
+  k.rec = Controller::blank();
+  k.rec.wanted = 1;
+  Ctx wait;
+  wait.ready = Ready::WAIT_METER;
+  k.boot(BootKind::POWER_ON, true, 0, wait, io);
+  CHECK(k.request(true, Source::USER, 5000, wait, io).reason == Reason::WAIT_METER);
+  k.tick(15000, {}, io);
+  CHECK(k.cmd);
+  Scheduler s;
+  s.cfg_known = true;
+  s.cfg = 1;
+  s.hw_min = 100;
+  Event ev[] = {{101 * 60, 0, false}, {106 * 60, 1, true}};
+  Pick pk;
+  CHECK(s.step(ev, 2, 107 * 60, true, 1, k.user_acted, pk) == Scheduler::ACT && !pk.ev.on);
+  k.request(false, Source::USER, 16000, {}, io);
+  CHECK(k.user_acted);
+}
+
 TEST(sched_resume_applies_missed_off_before_skipped_later_on) {
   // Down over an OFF at minute 101 and an ON at minute 106: the ON is skipped, the earlier OFF still acts.
   Event ev[2] = {{101 * 60, 0, false}, {106 * 60, 1, true}};

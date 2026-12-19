@@ -92,10 +92,15 @@ int nvs_erase_key(nvs_handle_t, const char *k) {
   writes++;
   return nvs.erase(k) ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
 }
+std::string fail_once;
 int get_(const char *k, bool blob, void *out, size_t *n) {
   auto it = nvs.find(k);
   if (it == nvs.end()) return ESP_ERR_NVS_NOT_FOUND;
   if (it->second.blob != blob) return ESP_ERR_NVS_TYPE_MISMATCH;
+  if (out == nullptr && fail_once == k) {
+    fail_once.clear();
+    return ESP_FAIL;
+  }
   if (out == nullptr && fail_len == k) return ESP_FAIL;
   if (out != nullptr && back_bad == k) return ESP_FAIL;
   size_t need = it->second.data.size() + (blob ? 0 : 1);
@@ -569,6 +574,17 @@ int main() {
     bool nothing = false;
     bool ok = repair_cut(-1, &nothing);
     check("repair_nothing_to_repair_writes_nothing", !ok && nothing && writes == 0 && nvs == before);
+  }
+  {
+    after_one_apply();
+    stage_third();
+    bool staged = apply_cut(-1);
+    auto before = nvs;
+    fail_once = "cred_b";
+    writes = 0;
+    bool refused = !repair_cut(-1);
+    check("repair_transient_selected_bank", staged && refused && fail_once.empty() && !writes &&
+          nvs == before && boot_view() == NEWER);
   }
   repair_sweep("repair_bad_selector", repair_bad_selector, NEWER, NEWER);
   repair_sweep("repair_unreadable_selected_bank", repair_bad_selected_bank, NEW, NEW);

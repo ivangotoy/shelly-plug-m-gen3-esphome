@@ -200,6 +200,17 @@ with tempfile.TemporaryDirectory() as tmp:
         ups = [x for x in (root / "trace").read_text().splitlines() if " upload " in f" {x} "]
         return r, ups, gh.read_text()
 
+    sample = root / "metrics.txt"
+    data = ('esphome_sensor_value{id="u",name="Uptime"} 100\n'
+            'esphome_binary_sensor_value{name="Trip latched"} 0\n'
+            'esphome_switch_value{name="Relay"} 0\n')
+    for why, extra in (("label", 'x{a="1",a="2"} 1\n'),
+                       ("series", 'esphome_sensor_value{name="Uptime",id="u"} 101\n')):
+        sample.write_text(data + extra + "esphome_scrape_complete 1\n")
+        r = subprocess.run([sys.executable, "-I", "scripts/plugcheck.py", "metrics", str(sample)],
+                           cwd=root, capture_output=True, text=True)
+        expect("reject_duplicate_" + why, r.returncode == 1 and "duplicate " + why in r.stdout)
+
     # unit file reader
     q = subprocess.run([sys.executable, "-I", str(root / "scripts/unitfile.py"), "curl", str(root / "work/units/u.yaml")],
                        capture_output=True, text=True)
@@ -239,6 +250,22 @@ with tempfile.TemporaryDirectory() as tmp:
     expect("unit_lint_bare_cr_reason", uf._check("ssh_authorized_keys", "ssh-ed25519 AAAA==\rssh-rsa BBBB==") ==
            "bare CR inside a line")
 
+    receipt_file = out / "receipt.json"
+    for phase, rec in (("start", "yes"), ("verify", "verified"), ("verify_upload", "yes")):
+        receipt_file.write_text(json.dumps(dict(verify="passed", slot="app_1", boot="abcd", recovery=rec,
+                                                why="old", revision="123", upload_elf="prev")))
+        r = subprocess.run([sys.executable, "-I", "scripts/plugcheck.py", "receipt", str(receipt_file),
+                            "phase=" + phase.split("_")[0]], cwd=root)
+        want = dict(phase=phase.split("_")[0], revision="123")
+        if phase != "start":
+            want["upload_elf"] = "prev"
+        if phase == "verify_upload":
+            want["recovery"] = "yes"
+        got = json.loads(receipt_file.read_text())
+        got.pop("updated", None)
+        expect("receipt_reset_" + phase, r.returncode == 0 and got == want)
+    receipt_file.unlink()
+
     # upload.sh
     r, ups, gh = run("upload.sh", "--bogus")
     expect("upload_unknown_argument", r.returncode == 2 and not ups)
@@ -257,6 +284,9 @@ with tempfile.TemporaryDirectory() as tmp:
     r, ups, gh = run("upload.sh", "--file", "marked.bin", "--recovery")
     expect("upload_takes_marked_image_recovery", stale == "app_0" and r.returncode == 0 and len(ups) == 1 and
            json.loads((out / "receipt.json").read_text()).get("pre_slot") == "unknown")
+    r, ups, _ = run("upload.sh", "--file", str(root / "marked.bin"), "--recovery")
+    expect("recovery_absolute_file", r.returncode == 0 and len(ups) == 1 and
+           ups[0].endswith(" --file /config/marked.bin"))
     (root / "old.bin").write_bytes(image(0xAA))
     (out / "receipt.json").unlink()
     r, ups, gh = run("upload.sh", "--file", "old.bin", RELAY="1")

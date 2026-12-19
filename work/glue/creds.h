@@ -260,9 +260,24 @@ inline bool cred_repair_(bool *unconfirmed = nullptr, bool *nothing = nullptr) {
   const char *note = "";
   CredSrc src = cred_load_(h, cur, v, gen, note);
   bool ok = false;
+  // A second read into out (scratch) must give the same set (source, generation, note, values): a read error that
+  // came only once never rewrites the newer bank from the older one.
+  auto stable = [&]() {
+    plogic::CredView check;
+    uint32_t again = 0;
+    const char *why = "";
+    if (cred_load_(h, out, check, again, why) != src || gen != again || strcmp(note, why)) return false;
+    for (size_t i = 0; i < plogic::CRED_COUNT; ++i) {
+      if ((v.p[i] == nullptr) != (check.p[i] == nullptr) || v.n[i] != check.n[i] ||
+          (v.p[i] && memcmp(v.p[i], check.p[i], v.n[i]))) return false;
+    }
+    return true;
+  };
   if (!note[0]) {
     if (nothing != nullptr) *nothing = true;
     ESP_LOGI(PX_TAG, "repair_credentials: nothing to repair");
+  } else if (!stable()) {
+    ESP_LOGW(PX_TAG, "repair_credentials: inconsistent reads, no write");
   } else {
     // out is scratch for the bank reads here (v points into cur), then holds the new bank.
     uint32_t top = 0, g = 0;

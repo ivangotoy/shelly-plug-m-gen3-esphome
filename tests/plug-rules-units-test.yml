@@ -7,6 +7,32 @@ rule_files:
   - ../deploy/prometheus/shelly-plug-inventory.yml
 evaluation_interval: 1m
 tests:
+  - name: memory_boundaries
+    interval: 1m
+    input_series:
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Free heap"}'
+        values: '49152 49151 49151 49151 49152'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Largest free block"}'
+        values: '32768 32767 32767 32767 32768'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="b",unit_id="b",name="Lowest task stack"}'
+        values: '1024 1023 1023 1023 1024'
+      - series: 'esphome_sensor_value{job="other",instance="x",unit_id="x",name="Free heap"}'
+        values: '1+0x4'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="ShellyPlugMemoryLow",alertstate="firing"}'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'count by(unit_id) (ALERTS{alertname="ShellyPlugMemoryLow",alertstate="firing"})'
+        eval_time: 3m
+        exp_samples:
+          - labels: '{unit_id="a"}'
+            value: 1
+          - labels: '{unit_id="b"}'
+            value: 2
+      - expr: 'ALERTS{alertname="ShellyPlugMemoryLow",alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+
   - name: target_removed_from_discovery
     interval: 1m
     input_series:
