@@ -23,15 +23,21 @@
 #include <libssh/libssh.h>
 #include <libssh/server.h>
 
+// Defined only in the sntrup761.c that sntrup761.cmake generates: the link fails when libssh's own sntrup761.c
+// (constant-size arrays, about 54 KB of stack) was compiled instead; sntrup761.cmake stops the build unless it
+// replaced exactly one shipped source.
+extern "C" const int plug_sntrup761_len_arrays;
+
 namespace esphome {
 namespace ssh_console {
 
 static const char *const TAG = "ssh_console";
 
 static const uint16_t SSH_PORT = 22;
-// Observed low-water mark 84 B at 12288 B under SSH use; 14336 leaves about 2 KB. Recheck the ssh_console stack after
-// any libssh or console change.
-static const size_t SSH_TASK_STACK_SIZE = 14336;
+// Measured 18356 B used on the plug in a sntrup761 session with mid-session rekeys (host estimate was 33380 B:
+// 12204 B base peak + 21176 B for sntrup761_enc with len-sized arrays); 24576 keeps about 6 KB spare (6220 B). Remeasure with `tasks` after any libssh
+// or console change. Heap cost vs the old 14336 B: +10240 B.
+static const size_t SSH_TASK_STACK_SIZE = 24576;
 // Same priority as ESPHome's loopTask: the task only ever blocks on sockets, so it never starves the main loop.
 static const UBaseType_t SSH_TASK_PRIORITY = 1;
 static const uint32_t AUTH_TIMEOUT_MS = 30000;
@@ -235,6 +241,7 @@ void SSHConsole::dump_config() {
   ESP_LOGCONFIG(TAG, "  Password login: %s", this->password_.empty() ? "off" : "on");
   ESP_LOGCONFIG(TAG, "  Task stack: %u bytes, priority %u", static_cast<unsigned>(SSH_TASK_STACK_SIZE),
                 static_cast<unsigned>(SSH_TASK_PRIORITY));
+  ESP_LOGCONFIG(TAG, "  Key exchange: sntrup761 (len-sized arrays %d)", plug_sntrup761_len_arrays);
 }
 
 void SSHConsole::task_entry_(void *arg) {

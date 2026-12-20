@@ -16,10 +16,11 @@ import re, sys, tempfile
 
 RESERVE = 1500
 # SSH console task: no single frame of its code above SSH_FRAME, none without a compile-time bound. Its stack
-# (SSH_TASK_STACK_SIZE) keeps the peak seen on the plug (12204 B used of 12288 B, 84 B left) plus SSH_HEADROOM.
+# (SSH_TASK_STACK_SIZE) keeps SSH_PEAK plus SSH_HEADROOM: 18356 B used, measured on the plug with the `tasks`
+# console command in a sntrup761 session with mid-session rekeys; remeasure there after any libssh or console change.
 SSH_FRAME = 1536
 SSH = r'(?:^|::)(?:SSHConsole::(?!snapshot_$)\w+|plugext::ssh_\w+)$'
-SSH_PEAK, SSH_HEADROOM = 12204, 2048
+SSH_PEAK, SSH_HEADROOM = 18356, 2048
 # Functions that run on the web server task (httpd): the gate applies to them.
 HTTPD = [
     r'(?:SettingsHandler|HistoryHandler|UploadRefuse)::\w+',

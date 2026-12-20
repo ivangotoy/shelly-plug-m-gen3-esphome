@@ -72,7 +72,8 @@ esp32:
   framework:
     type: esp-idf
     components:
-      - david-cermak/libssh^0.12.2
+      # Exact pin: components/ssh_console/sntrup761.cmake replaces this version's sntrup761.c, checked by sha256
+      - david-cermak/libssh==0.12.2
     sdkconfig_options:
       CONFIG_PARTITION_TABLE_OFFSET: "0x10000"
       # libssh: mbedTLS curves, SHA-512, RSA (ESP-IDF 6), PEM keys and pthread locking
@@ -90,6 +91,10 @@ esp32:
       CONFIG_MBEDTLS_THREADING_C: "y"
       CONFIG_MBEDTLS_THREADING_ALT: "n"
       CONFIG_MBEDTLS_THREADING_PTHREAD: "y"
+      # libssh: post-quantum sntrup761x25519-sha512 (OpenSSH 10.6 warns without one; the component's Kconfig default
+      # is off); its sntrup761.c is replaced at build time by a copy components/ssh_console/sntrup761.cmake generates.
+      # ML-KEM stays off.
+      CONFIG_LIBSSH_SNTRUP761: "y"
       # Alerts: the Gotify server accepts TLS 1.3 only; without this the handshake is refused (protocol version)
       CONFIG_MBEDTLS_SSL_PROTO_TLS1_3: "y"
       # libssh calls access() and mkdir(), which ESP-IDF only provides with directory support

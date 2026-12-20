@@ -3,6 +3,8 @@
 Without a username nobody can log in; without a password only public keys are accepted.
 """
 
+from pathlib import Path
+
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import esp32
@@ -52,6 +54,12 @@ CONFIG_SCHEMA = cv.Schema(
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
+# libssh 0.12.2's sntrup761.c sizes the arrays of its recursive Decode and Encode by a constant (761) at every level:
+# about 54 KB of stack for one key exchange. sntrup761.cmake (next to this file) generates a copy sized by len (as
+# OpenSSH) and swaps it in for the shipped file, deferred to the end of the top-level configure (the libssh target then
+# exists); it stops the build when the shipped file is not the pinned one.
+SNTRUP761_CMAKE = Path(__file__).resolve().parent.joinpath("sntrup761.cmake").as_posix()
+
 
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
@@ -80,3 +88,7 @@ async def to_code(config):
         cg.add(var.add_status_text(await cg.get_variable(text_id)))
     # esp_console is excluded by ESPHome's default IDF component list.
     esp32.include_builtin_idf_component("console")
+    esp32.add_src_cmake(
+        f'include("{SNTRUP761_CMAKE}")\n'
+        'cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL plug_sntrup761_swap)\n'
+    )

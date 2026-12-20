@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Host tests: test_logic.cpp (work/plug_logic.h and the shared glue includes, with the reproductions against
 # tests/old_logic.h and tests/old_overload.h), the further programs (glue_test.py, ops.py, import_cases.py,
-# plug-rules-test.yml), ext_glue.py (functions of plug_ext.h outside work/glue, the /state.json formatters of glue/state_json.h), state_scope.py (the real state_json_ compiled in its one scope and executed), landing_test.js (the LAN page), trip_trace.cpp (the readings before a trip), provision_store.cpp (the credential banks), stack_report.py (the build's stack report, against synthetic frames, and the SSH task stack floor of work/components/ssh_console), the dashboard queries through promtool (dashboard_check.py) and static checks of work/. One line per test, then "passed N failed M".
+# plug-rules-test.yml), ext_glue.py (functions of plug_ext.h outside work/glue, the /state.json formatters of glue/state_json.h), state_scope.py (the real state_json_ compiled in its one scope and executed), landing_test.js (the LAN page), trip_trace.cpp (the readings before a trip), provision_store.cpp (the credential banks), stack_report.py (the build's stack report, against synthetic frames, and the SSH task stack floor of work/components/ssh_console), libssh_patch.py (the libssh pin and the sntrup761.c generated at build time: its CMake under cmake -P), the dashboard queries through promtool (dashboard_check.py) and static checks of work/. One line per test, then "passed N failed M".
 # Exit 1 on any failed test, on a nonzero or missing child status, on a summary that does not match the lines, and on
-# a missing tool (g++, node, python3 with PyYAML, promtool or the prom/prometheus:v3.7.3 image).
+# a missing tool (g++, node, python3 with PyYAML, cmake, promtool or the prom/prometheus:v3.7.3 image).
 # Build output goes to a new directory under ${TMPDIR:-out}/plug-tests, removed at the end.
 set -u
 R="$(cd "$(dirname "$0")/.." && pwd)"
@@ -64,7 +64,7 @@ program() {
 }
 
 # Tools. A missing tool is a failure, not a skip.
-for tool in g++ node python3; do
+for tool in g++ node python3 cmake; do
   command -v "$tool" > /dev/null 2>&1
   check "tool_$tool" $? "$tool not found"
 done
@@ -115,6 +115,7 @@ program history_render node "$T/history_render.js"
 program landing node "$T/landing_test.js"
 program generated_gate python3 "$T/generated_gate.py"
 program stack_report python3 "$T/stack_report.py"
+program libssh_patch python3 -I "$T/libssh_patch.py"
 "${PROMTOOL[@]}" test rules tests/plug-rules-test.yml > "$S/promtool.log" 2>&1
 rc=$?
 [ "$rc" -eq 0 ] || tail -15 "$S/promtool.log"
