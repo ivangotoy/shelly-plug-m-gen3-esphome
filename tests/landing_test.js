@@ -1,11 +1,13 @@
 // Runs deploy/nginx/plug.js (the LAN page) against a DOM stub and a fetch whose answers the test releases one by
-// one: one state read in flight at a time (a slow answer is shown, not dropped by the next poll), after a
+// one: one state read in flight at a time (a slow answer is shown, not dropped by the next poll), a failed read
+// (unknown values, no relay colour, the last trip latch kept) whose message the next good read clears, after a
 // confirmation the answer of a read started before it is dropped and a fresh one follows, the ON outcome (a lost
 // answer or a failure after the POST is unknown, not sent again and kept when the read-back fails; a JSON ok false is a
 // refusal; 400, 401, 403, 404, 413, 503, a nonce answer without a JSON refusal or a failure before the POST switched
 // nothing), the unknown ON warning is kept by a read of another unit or one with the relay off at the clicked revision
 // and replaced by the relay read once a read shows the relay on or another revision, a nonce answer without a nonce
-// of 16 hex digits is not posted, "Next OFF" and "Last run".
+// of 16 hex digits is not posted, "Next OFF", "Last run" and "Since boot" (unknown for a wrong unit, a failed read,
+// no diag or null fields; an older index.html without the row still shows the read).
 "use strict";
 const vm = require("vm");
 const fs = require("fs");
@@ -18,13 +20,14 @@ const check = (name, ok, why) => {
 };
 const flush = () => new Promise((r) => setImmediate(r));
 const answer = (j) => ({ ok: true, status: 200, json: async () => j });
+const settle = (x, a) => (a instanceof Error ? x.no(a) : x.ok(a));  // a pending fetch answers a, or fails with the Error a
 const state = (relay, rev) => ({ unit: "u", boot: "abcd", rev, relay, eligible: !relay, latched: false, cutoff: "",
                                  block: "none", next_on: "now", last: "", power_w: 0, voltage_v: 230, temp_c: 30 });
 
-function page() {
+function page(absent = []) {  // absent: ids the page has not (an older index.html)
   const els = {}, pending = [], timers = {};
-  const get = (id) => (els[id] = els[id] || { id, style: {}, textContent: "", hidden: false,
-                                              addEventListener(_e, f) { this.click = f; } });
+  const get = (id) => absent.includes(id) ? null : (els[id] = els[id] || { id, style: {}, textContent: "",
+    hidden: false, addEventListener(_e, f) { this.click = f; } });
   vm.runInNewContext(src, {
     location: { pathname: "/u/u/" }, document: { getElementById: get }, encodeURIComponent, Date, Math,
     setInterval: (f, t) => { timers[t] = f; return 0; },
@@ -34,6 +37,18 @@ function page() {
 }
 
 async function main() {
+  // A failed read shows the plug unreachable without the relay colour, keeping the last known trip latch; the next
+  // good read clears the message and shows the read.
+  const err = page();
+  err.pending[0].ok(answer({ ...state(false, 2), latched: true })); await flush();
+  err.poll(); err.pending[1].no(new Error("offline")); await flush();
+  const down = err.get("latched").style.display === "block" && !err.get("relay").className &&
+    err.get("relay").textContent === "unknown" && err.get("msg").textContent === "Plug not reachable: offline" &&
+    err.get("on").hidden;
+  err.poll(); err.pending[2].ok(answer(state(true, 3))); await flush();
+  check("poll_recovers", down && !err.get("msg").textContent && err.get("relay").textContent === "ON" &&
+    err.get("relay").className === "on" && err.get("latched").style.display === "none",
+    JSON.stringify([down, err.get("msg").textContent, err.get("relay").className]));
   const live = page();
   live.pending[0].ok(answer({ ...state(true, 2), current_run: { elapsed_s: 65, kwh: 0.12,
     cost_eur: 0.014, partial: true, cost_partial: true, unpriced_kwh: 0.01 } }));
@@ -41,6 +56,36 @@ async function main() {
   const running = live.get("current").textContent;
   check("current_partial", running === "1 min 5 s, about 0.120 kWh, about 0.014 EUR + " +
     "0.010 kWh without price, started before the restart", running);
+  // "Since boot" from diag of the snapshot: the lowest measured task stack (a task not sampled yet is null and left
+  // out, a measured 0 kept), unknown for a wrong unit, a failed read, an older firmware without diag and null fields.
+  const md = page();
+  const diag = { heap_min: 54244, stack_min: { ssh: 12620, httpd: 1492, ping: null }, alloc_failures: 0, prot_gap_max_ms: 1018 };
+  const diagAt = async (a) => {  // the answer to the read in flight, then a poll starts the next read
+    settle(md.pending[md.pending.length - 1], a);
+    await flush();
+    md.poll();
+    return md.get("diag").textContent;
+  };
+  const diags = [await diagAt(answer({ ...state(true, 1), diag })),
+    await diagAt(answer({ ...state(true, 2), unit: "v", diag })),
+    await diagAt(answer({ ...state(true, 3), diag })),
+    await diagAt(new Error("offline")),
+    await diagAt(answer({ ...state(true, 4), diag: null })),
+    await diagAt(answer({ ...state(true, 5), diag: { heap_min: null, stack_min: { ssh: null, ping: null },
+      alloc_failures: null, prot_gap_max_ms: null } })),
+    await diagAt(answer({ ...state(true, 6), diag: { heap_min: 0, stack_min: { loop: 0, ssh: 12 }, alloc_failures: 3 } })),
+    live.get("diag").textContent];
+  const fullDiag = "Heap min 54244 B, stack min httpd 1492 B, allocation failures 0, longest check gap 1018 ms";
+  check("boot_diag", JSON.stringify(diags) === JSON.stringify([fullDiag, "unknown", fullDiag, "unknown", "unknown",
+    "Heap min unknown, stack min unknown, allocation failures unknown, longest check gap unknown",
+    "Heap min 0 B, stack min loop 0 B, allocation failures 3, longest check gap unknown", "unknown"]), JSON.stringify(diags));
+  // The row is in index.html; an older index.html without it still shows the read.
+  const oldPage = page(["diag"]);
+  oldPage.pending[0].ok(answer({ ...state(true, 1), diag }));
+  await flush();
+  const html = fs.readFileSync(path.join(__dirname, "..", "deploy", "nginx", "index.html"), "utf8");
+  check("boot_diag_row", html.includes('<span id="diag">') && oldPage.get("relay").textContent === "ON",
+    "row " + html.includes('<span id="diag">') + ", older page relay " + oldPage.get("relay").textContent);
   // An older firmware without current_run while on, and the relay off.
   for (const [on, want] of [[true, "unknown"], [false, "none"]]) {
     const q = page();
@@ -83,7 +128,6 @@ async function main() {
   // The ON flow up to the confirm answer: OFF on screen, click, a valid nonce, then `confirm` answers as given (an
   // answer object, or an Error the fetch rejects with); the read-back answers `back` (default ON). Returns the page,
   // with the message shown at the confirm answer (before the read-back) in `atAnswer`.
-  const settle = (x, a) => (a instanceof Error ? x.no(a) : x.ok(a));
   const onFlow = async (confirm, back) => {
     const q = page();
     q.pending[0].ok(answer(state(false, 1)));

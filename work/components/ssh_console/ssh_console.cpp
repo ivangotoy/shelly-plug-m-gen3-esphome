@@ -98,12 +98,12 @@ void SSHConsole::setup() {
 
 void SSHConsole::loop() {
   // Restart: the answer first ("restarting" or the refusal), the restart 300 ms later, asked again then (a storage
-  // fault that came in between still refuses it, logged). A relay request posted to the loop (an OFF, or a toggle,
-  // which is posted as a start and can switch off) is done first: the restart waits for the next loop, so the restart
-  // cannot keep the relay state the request ends.
+  // fault that came in between still refuses it, logged). A relay request reserved or posted to the loop (an OFF, or
+  // a toggle, which is posted as a start and can switch off) is refused or done first: the restart waits for the next
+  // loop, so the restart cannot keep the relay state the request ends.
   auto waiting = [](const std::atomic<Phase> &ph) {
     Phase p = ph.load();
-    return p == Phase::PHASE_POSTED || p == Phase::PHASE_LEFT;
+    return p == Phase::PHASE_RESERVING || p == Phase::PHASE_POSTED || p == Phase::PHASE_LEFT;
   };
   if (this->restart_due_ && millis() - this->restart_at_ >= 300 && !waiting(this->relay_stop_.phase) &&
       !waiting(this->relay_start_.phase)) {
@@ -695,7 +695,7 @@ int SSHConsole::cmd_relay(void *context, int argc, char **argv) {
   }
   Phase idle = Phase::PHASE_IDLE;
   if (off) {
-    if (!console->relay_stop_.phase.compare_exchange_strong(idle, Phase::PHASE_POSTED)) {
+    if (!console->relay_stop_.phase.compare_exchange_strong(idle, Phase::PHASE_RESERVING)) {
       console->write_("relay busy: an earlier OFF is still with the main loop\r\n");
       return 1;
     }
@@ -710,24 +710,24 @@ int SSHConsole::cmd_relay(void *context, int argc, char **argv) {
     }
     console->relay_start_.cmd.store(strcmp(a, "on") == 0 ? 1 : 2);
     console->relay_start_ms_.store(millis());
-    // The check above keeps the payload of a start still with the loop; the post decides busy, so the wait below is
-    // only ever for this start.
-    if (!console->relay_start_.phase.compare_exchange_strong(idle, Phase::PHASE_POSTED)) {
+    // The check above keeps the payload of a start still with the loop; the reservation decides busy, so the wait below
+    // is only ever for this start.
+    if (!console->relay_start_.phase.compare_exchange_strong(idle, Phase::PHASE_RESERVING)) {
       console->write_("relay busy: an earlier start is still with the main loop\r\n");
       return 1;
     }
   }
   Request &r = off ? console->relay_stop_ : console->relay_start_;
-  // Posted first, the restart flag read after: the loop sets the flag before it reads the phases at the restart, so
-  // either it sees this post and does it first, or this read sees the flag. Flag set: the own request is withdrawn
-  // and refused; a withdrawal that fails means the loop took it, so its answer is waited for as below.
+  // Reserved first, the restart flag read after: the loop sets the flag before it reads the phases at the restart and
+  // waits while a request is reserved, so either this read sees the flag or the loop waits for this request. The loop
+  // never claims a reserved request: flag set, it is freed and refused (no relay command runs once the restart is
+  // scheduled); flag clear, it is posted and done before the restart. Nothing blocks between reserve and post.
   if (console->restart_pending_.load()) {
-    Phase posted = Phase::PHASE_POSTED;
-    if (r.phase.compare_exchange_strong(posted, Phase::PHASE_IDLE)) {
-      console->write_("refused: a restart is scheduled, relay not changed\r\n");
-      return 1;
-    }
+    r.phase.store(Phase::PHASE_IDLE);
+    console->write_("refused: a restart is scheduled, relay not changed\r\n");
+    return 1;
   }
+  r.phase.store(Phase::PHASE_POSTED);
   // An unclaimed start is withdrawn (never left to run later); an OFF stays and is done by the loop.
   switch (console->await_(r.phase, !off)) {
     case Wait::WAIT_WITHDRAWN:

@@ -144,7 +144,8 @@ def metrics(path):
             v = float(m.group(4))
         except ValueError:
             fail("metrics: value not a number")
-        key = (m.group(1), tuple(sorted(labels.items())))
+        # An empty label value is the label left out (Prometheus data model): not part of the series identity.
+        key = (m.group(1), tuple(sorted((k, v) for k, v in labels.items() if v != "")))
         if key in series:
             fail("metrics: duplicate series")
         series.add(key)

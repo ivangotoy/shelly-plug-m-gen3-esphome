@@ -615,7 +615,14 @@ inline void timer_start() {
   }
 }
 inline void timer_cancel() {
-  if (P().ctrl.cancel_timer(P().io)) ESP_LOGI(PX_TAG, "timer cancelled");
+  bool saved = true;
+  if (!P().ctrl.cancel_timer(P().io, &saved)) return;
+  if (saved) {
+    ESP_LOGI(PX_TAG, "timer cancelled");
+  } else {
+    ESP_LOGW(PX_TAG, "timer cancelled, timed-run flag not cleared (save failed): a reset before the relay goes off "
+                     "keeps it off");
+  }
 }
 inline void cancel_pending_on() {
   if (P().ctrl.cancel_pending_on(now_ms(), P().io)) ESP_LOGI(PX_TAG, "pending ON cancelled; the relay stays off");
@@ -731,6 +738,9 @@ inline void on_power(float w) {
   bool complete = p.fv_set && p.fi_set;
   p.fv_set = p.fi_set = false;
   uint64_t now = now_ms();
+  // An overdue meter is checked before the frame is taken in, with the relay on or off: a late frame must not erase
+  // the gap before it (on: the trip; off: the cancel of the pending ONs and the alert).
+  if (now - p.in.frame_ms > plogic::METER_FAULT_MS) eval_protection_(now);
   if (!complete || !p.in.on_frame(p.fv, p.fi, w, now)) return;
   p.trace.sample(now, p.in);  // before the protection check, so a tripping frame is in the trace
   eval_protection_(now);
@@ -885,7 +895,10 @@ inline void energy_minute(uint64_t ms, int64_t epoch, bool dated, bool back, uin
 // NTC: the reading and the ADC voltage behind it (rail check).
 inline void on_temperature(float t) {
   auto &p = P();
-  if (!p.in.on_temp(t, id(ntc_adc).state, now_ms())) {
+  uint64_t now = now_ms();
+  // The same for an overdue temperature before the reading is taken in.
+  if (now - p.in.temp_ms > plogic::TEMP_FAULT_MS) eval_protection_(now);
+  if (!p.in.on_temp(t, id(ntc_adc).state, now)) {
     ESP_LOGW(PX_TAG, "temperature %.1f C (NTC %.3f V) rejected", t, id(ntc_adc).state);
     return;
   }
@@ -934,6 +947,7 @@ struct Hist {
   bool boot{true};  // no counted tick since boot: the energy between the last checkpoint and the reset is lost
   bool lost{false};  // energy dropped by ticks without a synced clock since the last counted tick
   uint64_t last_pulses{0};
+  uint64_t last_unpriced{0};  // undated pulses (Extra::unpriced) at the last tick
   double last_eur{0.0};
   uint32_t write_fail{0};
   union Copy {
@@ -1058,6 +1072,10 @@ inline void tick() {
   uint64_t pulses = p.acct.c.pulses;
   double eur = p.acct.c.cost;
   auto now = id(ntp_time).now();
+  // Undated pulses since the last tick (no valid clock at their acquisition): in no bucket, also when the clock is
+  // synced again at this tick.
+  uint64_t missed = h.have_base ? p.acct.x.unpriced - h.last_unpriced : 0;
+  h.last_unpriced = p.acct.x.unpriced;
   if (!h.have_base || !now.is_valid() || p.sched.clock != plogic::ClockState::SYNCED) {
     // Not counted: energy since the last tick is in no bucket. Only when pulses came is anything lost; it may belong
     // to the buckets open at the loss (no tick advances them meanwhile), so they are partial. Before the first counted
@@ -1076,7 +1094,8 @@ inline void tick() {
     h.have_base = true;
     return;
   }
-  double dk = (double) (pulses - h.last_pulses) / plogic::PULSES_PER_KWH;
+  uint64_t delta = pulses - h.last_pulses;
+  double dk = (double) (delta > missed ? delta - missed : 0) / plogic::PULSES_PER_KWH;
   double de = eur - h.last_eur;
   h.last_pulses = pulses;
   h.last_eur = eur;
@@ -1085,6 +1104,16 @@ inline void tick() {
   bool bh, bd, bm;
   {
     LockGuard g(h.mu);
+    // Undated energy in this interval may belong to the buckets open at the last tick or to the ones this tick
+    // opens: both are partial (as for energy dropped by ticks without a synced clock).
+    if (missed) {
+      h.lost = true;
+      if (!h.boot) {
+        h.hours.b[47].flags |= plogic::B_PARTIAL;
+        h.days.b[61].flags |= plogic::B_PARTIAL;
+        h.months.b[23].flags |= plogic::B_PARTIAL;
+      }
+    }
     bh = h.hours.advance((uint32_t) (now.timestamp / 3600), ch);
     bd = h.days.advance(day_key_(now), cd);
     bm = h.months.advance(month_key_(now), cm);
@@ -2600,9 +2629,9 @@ inline void tick_10s() {
   if (n % 3 == 1) diag_tick_();
 }
 
-// 5 min: checkpoint when changed (see plogic::Accounting::want_save).
+// 5 min: checkpoint when changed (see plogic::Accounting::want_save) or when the voltage quality record changed.
 inline void tick_5min() {
-  if (P().acct.want_save()) save_checkpoint_();
+  if (P().acct.want_save() || P().vq_dirty) save_checkpoint_();
 }
 
 // Sensor values

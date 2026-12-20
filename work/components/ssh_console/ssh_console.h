@@ -134,9 +134,11 @@ class SSHConsole : public Component {
   // reads the answer and frees it (IDLE). On its timeout the console withdraws a posted request it may withdraw
   // (POSTED to IDLE) or leaves it to be done (POSTED to LEFT: the loop takes it, LEFT to DETACHED); a claimed one it
   // leaves (CLAIMED to DETACHED). The loop frees a detached request once done. Restart, relay stop, relay start and
-  // LED each have their own.
+  // LED each have their own. A relay command reserves its request first (IDLE to RESERVING), then posts it (RESERVING
+  // to POSTED) or, with a restart scheduled, frees it (IDLE); the loop never claims a reserved request.
   enum class Phase : uint8_t {
     PHASE_IDLE,
+    PHASE_RESERVING,
     PHASE_POSTED,
     PHASE_LEFT,
     PHASE_CLAIMED,
@@ -172,7 +174,7 @@ class SSHConsole : public Component {
   static constexpr const char *ALREADY_SCHEDULED = "already scheduled";  // answer while restart_due_ is set
   bool restart_due_{false};                         // main loop only
   // Set by the main loop with restart_due_, cleared when a restart refused at fire time clears it; read by cmd_relay
-  // after its post (the console refuses a relay command while a restart is scheduled).
+  // while its request is reserved (the console refuses a relay command while a restart is scheduled).
   std::atomic<bool> restart_pending_{false};
   uint32_t restart_at_{0};
 };

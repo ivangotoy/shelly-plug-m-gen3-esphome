@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host tests: test_logic.cpp (work/plug_logic.h and the shared glue includes, with the reproductions against
 # tests/old_logic.h and tests/old_overload.h), the further programs (glue_test.py, ops.py, import_cases.py,
-# plug-rules-test.yml), ext_glue.py (functions of plug_ext.h outside work/glue, the /state.json formatters of glue/state_json.h), state_scope.py (the real state_json_ body compiled in its one scope), landing_test.js (the LAN page), trip_trace.cpp (the readings before a trip), provision_store.cpp (the credential banks), stack_report.py (the build's stack report, against synthetic frames, and the SSH task stack floor of work/components/ssh_console), the dashboard queries through promtool (dashboard_check.py) and static checks of work/. One line per test, then "passed N failed M".
+# plug-rules-test.yml), ext_glue.py (functions of plug_ext.h outside work/glue, the /state.json formatters of glue/state_json.h), state_scope.py (the real state_json_ compiled in its one scope and executed), landing_test.js (the LAN page), trip_trace.cpp (the readings before a trip), provision_store.cpp (the credential banks), stack_report.py (the build's stack report, against synthetic frames, and the SSH task stack floor of work/components/ssh_console), the dashboard queries through promtool (dashboard_check.py) and static checks of work/. One line per test, then "passed N failed M".
 # Exit 1 on any failed test, on a nonzero or missing child status, on a summary that does not match the lines, and on
 # a missing tool (g++, node, python3 with PyYAML, promtool or the prom/prometheus:v3.7.3 image).
 # Build output goes to a new directory under ${TMPDIR:-out}/plug-tests, removed at the end.

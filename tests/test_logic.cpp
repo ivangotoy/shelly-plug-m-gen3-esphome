@@ -911,6 +911,39 @@ TEST(ctrl_min_off_time) {
   CHECK(d.accepted);
 }
 
+// Cancelling a timed OFF whose flag clear is not saved (the put-back works): the timer is gone all the same (no OFF
+// at its deadline), the flag stays in the record and on flash, and the caller learns that the clear was not saved.
+TEST(timer_cancel_save_error_is_reported) {
+  struct Flaky : MockIo {
+    bool fail_next = false;
+    bool save(const Record &r) override {
+      if (fail_next) {
+        fail_next = false;
+        saves++;
+        last = r;
+        return false;
+      }
+      return MockIo::save(r);
+    }
+  } io;
+  Ctx c = ready_ctx();
+  Controller k;
+  k.rec = Controller::blank();
+  CHECK(k.request(true, Source::USER, 1000, c, io).accepted);
+  CHECK(k.start_timer(false, 60000, 2000, io).accepted);
+  io.fail_next = true;
+  bool saved = true;
+  CHECK(k.cancel_timer(io, &saved));
+  CHECK(!saved);
+  CHECK(!k.tmr_active && !k.store_fault());
+  CHECK((k.rec.reserved & RF_TIMED_RUN) && (io.durable.reserved & RF_TIMED_RUN));
+  k.tick(62000, c, io);
+  CHECK(k.cmd && io.pin_off == 0);
+  CHECK(k.start_timer(false, 60000, 63000, io).accepted);
+  CHECK(k.cancel_timer(io, &saved) && saved);
+  CHECK(!(io.durable.reserved & RF_TIMED_RUN));
+}
+
 TEST(ctrl_auto_off_once_per_close_marks_timed_run) {
   Controller k;
   MockIo io;

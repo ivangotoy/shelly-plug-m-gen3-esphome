@@ -149,7 +149,7 @@ bool api_key_set(){return key_set;}
     fn("inline bool prov_web_login(") + fn("inline bool prov_gotify_token(") + \
     fn("inline uint64_t &apply_reboot_at_()", maint) + \
     fn("inline uint64_t &upd_restore_at_()", maint) + fn("inline bool apply_unit()", maint) + \
-    fn("inline void apply_schedule()") + fn("inline void save_checkpoint_()") + fn("inline bool cal_allowed_()") + \
+    fn("inline void apply_schedule()") + fn("inline void save_checkpoint_()") + fn("inline void tick_5min()") + fn("inline bool cal_allowed_()") + \
     fn("inline void json_off_in_(", sj) + fn("inline void json_num_(", sj) + r'''
 int passed=0, failed=0;
 void check(const char *name, bool ok){printf("%s %s\n", ok?"PASS":"FAIL", name); (ok?passed:failed)++;}
@@ -357,6 +357,19 @@ void checkpoint_after_failed_nvs_count(){
   bool skipped=!p.nvs_known && p.cp_failures==1 && p.cp_ok_ms==7 && p.cp_pref.disk.pulses==1 && !p.cp_pref.have;
   if(!(first && skipped)) printf("first %d skipped %d\n", first, skipped);
   check("checkpoint_after_failed_nvs_count", first && skipped);
+}
+// A voltage quality change with nothing else changed (no energy, runtime below the 15 min floor) is saved by the
+// next 5 min checkpoint; a 5 min tick with nothing changed after it writes nothing (no new generation).
+void quality_only_checkpoint(){
+  p=Fixture{}; stats_rc=ESP_OK; stats_avail=1000;
+  p.vq.r.sags=3; p.vq_dirty=true;
+  tick_5min();
+  uint32_t gen=cp_gen(p.acct.c.flags);
+  bool saved=!p.vq_dirty && p.vq_pref.disk.sags==3 && gen!=0 && !checkpoint_failed();
+  tick_5min();
+  bool idle=cp_gen(p.acct.c.flags)==gen;
+  if(!(saved && idle)) printf("saved %d idle %d\n", saved, idle);
+  check("quality_only_checkpoint", saved && idle);
 }
 void live_receipt(){
   struct {RunReceipt receipt; Accounting acct;} p{};
@@ -828,6 +841,78 @@ void clock_loss_partial_only_with_lost_energy(){
   check("history_clock_loss_energy_in_unsynced_ticks_partial", lost);
   check("history_first_counted_after_boot_partial_when_idle", boot);
 }
+// Undated energy (no valid clock at the acquisition) between two counted ticks, with the clock synced again at the
+// second: it is in no bucket, only the dated energy of the interval is counted, and the buckets open before and after
+// that tick are partial.
+void undated_between_ticks(){
+  hist()=Hist{}; hist().ready=true; hp=HFixture{}; ntp_time.valid=true;
+  const time_t E=1800000000;  // an hour start
+  step(E); step(E + 10); step(E + 3600);
+  hp.acct.add(3, NAN, false); hp.acct.add(2, 0.2f, true);
+  ntp_time.t=E + 7200; hist_ns::tick();
+  auto &b=hist().hours.b;
+  check("undated_between_ticks", partial(b[46].flags) && partial(b[47].flags) &&
+        std::fabs(b[47].kwh * PULSES_PER_KWH - 2) < 0.001 && b[47].eur > 0);
+}
+// The same with the second tick the first of a new local day: the day before and the new day are partial, as are
+// the hour before and the new hour, which holds only the dated energy.
+void undated_before_midnight(){
+  hist()=Hist{}; hist().ready=true; hp=HFixture{}; ntp_time.valid=true;
+  const time_t D=1800396000;  // 2027-01-20 00:00 local time
+  step(D - 2 * 86400); step(D - 2 * 86400 + 10); step(D - 86400 + 3600); step(D - 3600); step(D - 10);
+  auto &h=hist();
+  bool clean=h.days.b[61].flags==0 && h.hours.b[47].flags==0;
+  hp.acct.add(3, NAN, false); hp.acct.add(2, 0.2f, true);
+  ntp_time.t=D + 5; hist_ns::tick();
+  check("undated_before_midnight", clean && partial(h.days.b[60].flags) && partial(h.days.b[61].flags) &&
+        partial(h.hours.b[46].flags) && partial(h.hours.b[47].flags) &&
+        std::fabs(h.hours.b[47].kwh * PULSES_PER_KWH - 2) < 0.001);
+}
+// Clock loss and recovery on the real history tick, checkpoint and 5 min tick: dated energy, then energy without a
+// valid clock across a tick with the clock stepped back and up to the tick where it is synced again (with dated
+// energy in that interval too), a sag meanwhile, then dated energy. The acquisitions are Accounting::add with the
+// dated flag on_energy gives them (on_energy itself is tested in glue_test.py). Only the dated energy is in the hour
+// (partial), the lifetime total, cost and unpriced energy are exact, and the next 5 min tick saves all of it: at once
+// with a clean save, or with a failed totals write first (the extra values and the sag record are saved by it, the
+// totals stay changed and the following 5 min tick saves them). A 5 min tick with nothing changed after it writes
+// nothing.
+void clock_loss_recovery_checkpoint(bool fail){
+  hist()=Hist{}; hist().ready=true; hp=HFixture{}; ntp_time.valid=true;
+  p=Fixture{}; stats_rc=ESP_OK; stats_avail=1000; open_ok=true;
+  const time_t E=1800000000;  // an hour start
+  const uint32_t D=(uint32_t) (PULSES_PER_KWH / 100);  // 10 Wh
+  auto tick=[](time_t t, ClockState c){hp.acct=p.acct; hp.sched.clock=c; ntp_time.t=t; hist_ns::tick();};
+  tick(E, ClockState::SYNCED);
+  p.acct.add(D, 0.2f, true); tick(E + 10, ClockState::SYNCED);
+  p.acct.add(D, 0.2f, true); tick(E + 3600, ClockState::SYNCED);
+  tick_5min();
+  auto &b=hist().hours.b;
+  bool before=b[47].flags==0 && p.cp_pref.disk.pulses==2 * D && !checkpoint_failed() && !p.acct.want_save();
+  p.acct.add(3, NAN, false); tick(E + 3610, ClockState::STEPPED_BACK);
+  p.vq.r.sags=1; p.vq_dirty=true;
+  p.acct.add(4, NAN, false); p.acct.add(5, 0.2f, true); tick(E + 3620, ClockState::SYNCED);
+  p.acct.add(D, 0.2f, true); tick(E + 3630, ClockState::SYNCED);
+  const uint64_t total=3 * D + 12;
+  bool counted=p.acct.c.pulses==total && p.acct.x.unpriced==7 &&
+               std::fabs(p.acct.c.cost - (3 * D + 5) / PULSES_PER_KWH * 0.2) < 1e-9 &&
+               partial(b[47].flags) && std::fabs(b[47].kwh * PULSES_PER_KWH - (2 * D + 5)) < 0.01;
+  bool failed=true;
+  if(fail){
+    p.cp_pref.good=false; tick_5min(); p.cp_pref.good=true;
+    failed=checkpoint_failed() && p.cp_pref.disk.pulses==2 * D && p.extra_pref.disk.unpriced==7 && !p.vq_dirty &&
+           p.vq_pref.disk.sags==1 && p.acct.want_save();
+  }
+  tick_5min();
+  uint32_t gen=cp_gen(p.acct.c.flags);
+  bool saved=!checkpoint_failed() && p.cp_pref.disk.pulses==total && p.extra_pref.disk.unpriced==7 && !p.vq_dirty &&
+             p.vq_pref.disk.sags==1 && !p.acct.want_save() && gen!=0;
+  tick_5min();
+  bool idle=cp_gen(p.acct.c.flags)==gen;
+  if(!(before && counted && failed && saved && idle))
+    printf("before %d counted %d failed %d saved %d idle %d\n", before, counted, failed, saved, idle);
+  check(fail ? "clock_loss_recovery_failed_save" : "clock_loss_recovery_clean_save",
+        before && counted && failed && saved && idle);
+}
 // A boot: the series rebuilt from the saved slots and open buckets, then the first ticks. A rebuilt open bucket that
 // continues stays partial; a newest sealed slot (no open bucket saved) stays as sealed and the next period, the first
 // one counted, is partial.
@@ -1015,6 +1100,10 @@ int main(){
   histt::period_open_at_clock_loss_partial();
   histt::every_period_open_at_clock_loss_partial();
   histt::clock_loss_partial_only_with_lost_energy();
+  histt::undated_between_ticks();
+  histt::undated_before_midnight();
+  histt::clock_loss_recovery_checkpoint(false);
+  histt::clock_loss_recovery_checkpoint(true);
   histt::boot_after_rebuild();
   histt::history_power_steps();
   live_receipt();
@@ -1022,6 +1111,7 @@ int main(){
   histt::cal_change_resets_history();
   checkpoint_failed_sensor();
   checkpoint_after_failed_nvs_count();
+  quality_only_checkpoint();
   next_event_text();
   cal();
   loadt::recovery_frame_before_close();

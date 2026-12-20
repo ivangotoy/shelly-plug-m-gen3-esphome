@@ -1,6 +1,8 @@
 // Renders work/history.js against a small DOM stub and fake /history.json answers: signed power axis,
 // clipped bins marked, load steps listed with times since boot, the minute energy with a missing minute shown as no
-// data, one the last clear dropped as cleared with its reason, and a measured zero as 0, hour bars labelled in UTC (the
+// data, one the last clear dropped as cleared with its reason, and a measured zero as 0, the highest 15 min mean (latest
+// window, sign kept, no negative zero, a gap, flag or sparse bin starts it again), the last 7 closed days against the 7
+// before them (incomplete with a gap, a flag or no data, no negative zero), hour bars labelled in UTC (the
 // autumn DST fold gives two different labels), gaps not zero;
 // a 503 on one series (device busy) still requests and renders the later ones and names the failed series.
 "use strict";
@@ -52,6 +54,22 @@ setImmediate(() => {
     "2026-10-25T02:00:00.000Z,,,1,1", csv("hour"));
   check("csv_day_month", csv("day").endsWith("2024-10-04,1.5000,0.2000,2,1") &&
     csv("month").endsWith("2026-10,30.0000,4.0000,0,1"), csv("day"));
+  // The highest 15 min mean: 90 bins of 10 s in a row, each with at least 4 readings and no flag; a gap, a flagged or
+  // a sparse bin starts the window again. The sign is kept, a mean that rounds to zero prints 0.0 W; of equal windows
+  // the latest is reported.
+  const draw = new Function(src.replace("  load();", "  return power;").replace("(() =>", "return (() =>"))();
+  const demand = (items) => {
+    const out = {};
+    draw(out, { items, step_s: 10 });
+    return out.innerHTML.split("per bin) ")[1] || "no line";
+  };
+  const bins = Array(90).fill([10, 5, 0]);
+  const rolls = [demand([[-80, 5, 0], ...bins, [100, 4, 0], [0, 5, 0]]), demand(Array(90).fill([-2, 5, 0])),
+    demand([...Array(89).fill([0, 5, 0]), [-0.1, 5, 0]]), demand(Array(100).fill([10, 5, 0]))];
+  check("demand_roll", rolls[0].startsWith("11.0 W, ending 10 s") && rolls[1].startsWith("-2.0 W") &&
+    rolls[2].startsWith("0.0 W, ending 0 s") && rolls[3].startsWith("10.0 W, ending 0 s"), JSON.stringify(rolls));
+  const gaps = [null, [10, 5, 2], [10, 3, 0]].map((b) => demand([...bins.slice(1), b, ...bins.slice(1)]));
+  check("demand_gap", gaps.every((t) => t.startsWith("insufficient data")), JSON.stringify(gaps));
   const ys = [...pw.matchAll(/[ML]([\d.]+) ([\d.]+)/g)].map((m) => Number(m[2]));
   const zero = Number((pw.match(/y1="([\d.]+)"/) || [])[1]);
   check("history_power_negative_below_zero_line", ys.length === 4 && ys[1] > zero && ys[0] < zero,
@@ -62,6 +80,26 @@ setImmediate(() => {
   check("history_hour_labels_utc_distinct_in_fold", hr.includes("00:00 UTC") && hr.includes("01:00 UTC"), "labels");
   check("history_hour_missing_is_gap", hr.includes("no data") && hr.includes("1 without data"), "missing bucket");
   check("history_no_error", el("hist-msg").textContent === "", el("hist-msg").textContent);
+  // The last 7 closed days minus the 7 before them: 14 days in a row before the newest (open) one, none flagged or
+  // without data; the stored cost, no repricing. A difference that rounds to zero prints without a minus sign. Fewer
+  // than 14 closed days is incomplete: 14 rows without the day before the newest (13 closed days, each at its key), and
+  // no rows.
+  const daily = new Function(src.replace("  load();", "  return bars;").replace("(() =>", "return (() =>"))();
+  const compare = (change, day = (i) => ({ kwh: i < 7 ? 1 : 2, eur: i < 7 ? 0.3 : 0.2 }), keep = () => true) => {
+    const days = Array.from({ length: 15 }, (_, i) => ({ k: 20000 + i, f: 0, ...day(i), ...(i === 14 ? { kwh: 999 } : {}) }));
+    Object.assign(days[2], change);
+    days.splice(0, 15, ...days.filter((_, i) => keep(i)));
+    const out = {};
+    daily(out, "days", days, (b) => String(b.k), "day");
+    return (out.innerHTML.match(/Last 7 closed days[^<]*/) || ["no line"])[0];
+  };
+  const weeks = [compare({}), ...[{ f: 2 }, { f: 4 }, { k: 20001 }, { kwh: null }].map((x) => compare(x)),
+    compare({}, () => ({ kwh: 1.1, eur: 0.3 })),
+    compare({}, (i) => (i === 9 ? { kwh: 1.0996, eur: 0.299 } : { kwh: 1.1, eur: 0.3 })),
+    compare({}, undefined, (i) => i !== 13), compare({}, undefined, () => false)];
+  const week = (t) => "Last 7 closed days minus previous 7 " + t;
+  check("week_diff", JSON.stringify(weeks) === JSON.stringify([week("7.000 kWh, -0.70 EUR"), ...Array(4).fill(week("incomplete")),
+    week("0.000 kWh, 0.00 EUR"), week("0.000 kWh, 0.00 EUR"), week("incomplete"), week("incomplete")]), JSON.stringify(weeks));
   // Load steps: times since the current boot and the age from uptime_ms, so no synced clock is needed.
   check("history_load_steps_listed", pw.includes("#3: 100 W to 160 W, 30 s after boot (16 min 10 s ago)") &&
     pw.includes("#4: 160 W to -40 W, 15 min 40 s after boot (1 min 0 s ago)"), (pw.match(/Load steps.*/) || ["no list"])[0]);

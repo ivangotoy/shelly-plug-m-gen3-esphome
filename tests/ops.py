@@ -126,7 +126,8 @@ chmod 700 "$2"
         sessions.append(Client(key)); return sessions[-1]
     async def fstates(cli,names,wait=15):
         cli._use("states")
-        return {"Commissioned":bool(applied),"Unit ID":"u" if applied else "","Uptime":1.0 if applied else 1000.0,
+        # The plug names itself at boot and publishes "Unit ID" also before it is commissioned (plug_ext.h unit_boot).
+        return {"Commissioned":bool(applied),"Unit ID":"u","Uptime":1.0 if applied else 1000.0,
                 "Relay":False}
     async def fsleep(t): clock[0]+=t
     log=io.StringIO()
@@ -149,6 +150,34 @@ chmod 700 "$2"
     expect("provision reports the apply as a requested restart",
            "apply_unit accepted: restart requested (the plug restarts in 1 s if maintenance still holds)"
            in log.getvalue() and "the plug restarts\n" not in log.getvalue())
+    # No value is sent unless "Commissioned" is known and "Unit ID" is the unit's name (a state read that timed out
+    # gives only part of them); --force does not lift that. A known commissioned unit is left alone unless --force.
+    for label,snapshot,extra in (("missing_commissioned",{"Unit ID":"u"},[]),
+                                 ("missing_unit_id",{"Commissioned":False},[]),
+                                 ("wrong_unit_id",{"Commissioned":False,"Unit ID":"v"},[]),
+                                 ("force_missing_commissioned",{"Unit ID":"u"},["--force"]),
+                                 ("commissioned",{"Commissioned":True,"Unit ID":"u"},[]),
+                                 ("force_commissioned",{"Commissioned":True,"Unit ID":"u"},["--force"])):
+        client=Client(unit["api_key"])
+        log=io.StringIO(); code=0
+        with patch.dict(p["main"].__globals__,load_unit=lambda _:dict(unit),keyed=AsyncMock(return_value=client),
+                        states=AsyncMock(return_value=dict(snapshot,Uptime=1000.0,Relay=False))), \
+             patch.object(sys,"argv",["p","--unit","f","--host","h","--no-apply",*extra]),contextlib.redirect_stdout(log):
+            try: asyncio.run(p["main"]())
+            except SystemExit as e: code=e.code
+        if label=="force_commissioned":
+            ok=code in (0,None) and client.calls[-1]==p["ACTIONS"][-1][0] and "apply_unit" not in client.calls
+        elif label=="commissioned":
+            ok=code in (0,None) and client.calls==["device_info"] and "already commissioned" in log.getvalue()
+        else:
+            ok=(code==1 and client.calls==["device_info"] and not client.open
+                and "commissioning state unknown or Unit ID not" in log.getvalue())
+        expect("provision_state_"+label,ok)
+    # A state the plug marks missing is no value (the flag of the native API's state messages).
+    client=AsyncMock()
+    client.list_entities_services.return_value=([types.SimpleNamespace(key=1,name="Commissioned")],[])
+    client.subscribe_states=lambda send: send(types.SimpleNamespace(key=1,state=False,missing_state=True))
+    expect("provision_missing_state_is_unknown",asyncio.run(p["states"](client,{"Commissioned"},wait=0.001))=={})
     login=root/"login"
     login.write_text("demo:fixture\n")
     with patch.dict(os.environ,LOGIN_FILE=str(login),PLUG_URL="http://example.invalid"):
@@ -196,8 +225,11 @@ import re
 limit=int(re.search(r"> (\d+)$",r["expr"])[1])
 mem=[r for g in rules["groups"] for r in g["rules"] if r.get("alert")=="ShellyPlugMemoryLow"]
 floors=[("Free heap",49152),("Largest free block",32768),("Lowest task stack",1024)]
+# Exactly these three job-scoped terms joined by "or" (whitespace runs and order free): another operator, comparison or job
+# fails here as well as in the promtool test.
+terms={'(esphome_sensor_value{job="shelly-plug-m-gen3",name="%s"} < %d)' % item for item in floors}
 expect("memory_warning",len(mem)==1 and mem[0].get("for")=="2m" and
-       all('name="%s"} < %d)' % item in mem[0]["expr"] for item in floors))
+       sorted(" ".join(mem[0]["expr"].split()).split(" or "))==sorted(terms))
 expect("idle_checkpoint",1199<=limit<1260 and r.get("for")=="1m")
 print("failed",len(bad))
 raise SystemExit(bool(bad))

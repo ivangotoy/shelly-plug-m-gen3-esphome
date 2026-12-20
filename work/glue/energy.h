@@ -39,15 +39,17 @@ inline void period_check_() { period_check_(id(ntp_time).now()); }
 // One timestamp per acquisition: the validity, the period and the price of the new pulses all come from the
 // same reading of the clock. The period of the new pulses is settled first (a new day or month starts before they are added). Without a
 // valid time, or with the clock stepped back, they are undated: in the lifetime total and "unpriced" only, never
-// priced or dated later. The same delta and timestamp, zero deltas included, go to the minute energy of the history
-// (a clock stepped back clears it).
+// priced or dated later. Stepped back is the scheduler's state or, before its next 10 s tick has seen the step, a
+// UTC minute behind the one it last processed (the same comparison it makes). The same delta and timestamp, zero
+// deltas included, go to the minute energy of the history (a clock stepped back clears it).
 inline void on_energy(float kwh) {
   auto &p = P();
   if (!p.acct_ready) return;
   uint64_t ms = now_ms();
   uint32_t d = p.pscale.scale(p.ec.feed(kwh, ms), p.cal.gp);
   auto t = id(ntp_time).now();
-  bool back = p.sched.clock == plogic::ClockState::STEPPED_BACK;
+  bool back = p.sched.clock == plogic::ClockState::STEPPED_BACK ||
+              (t.is_valid() && p.sched.hw_min > 0 && (int64_t) t.timestamp / 60 < p.sched.hw_min);
   bool dated = t.is_valid() && !back;
   if (dated) period_check_(t);
   p.price = dated ? price_at_(t) : NAN;

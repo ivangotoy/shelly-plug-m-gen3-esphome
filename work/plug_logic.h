@@ -848,14 +848,17 @@ class Controller {
     return {true, Reason::OK};
   }
   // Cancels the one-shot timer only (never auto-off). Returns true when one was running. The timed-run flag is
-  // cleared only when its save works.
-  bool cancel_timer(Io &io) {
+  // cleared only when its save works; saved (when given) is false when that save failed: the timer is cancelled
+  // anyway and the flag stays in the record (a reset before the relay goes off keeps it off).
+  bool cancel_timer(Io &io, bool *saved = nullptr) {
+    if (saved != nullptr) *saved = true;
     if (!this->tmr_active) return false;
     this->tmr_active = false;
     if (!this->tmr_on && !this->off_armed && !this->stop_armed && (this->rec.reserved & RF_TIMED_RUN)) {
       Record next = this->rec;
       next.reserved &= ~RF_TIMED_RUN;
-      this->commit_(next, io);
+      bool ok = this->commit_(next, io);
+      if (saved != nullptr) *saved = ok;
     }
     return true;
   }
@@ -3698,6 +3701,7 @@ struct NetGuard {
         NetAct a0 = this->incident ? NetAct::BACK_ALERT : NetAct::NONE;
         this->incident = false;
         this->upstream_alerted = this->modem_alerted = false;
+        this->refused = "";  // the next outage alerts its refusal reason again
         this->disqualify();
         this->state = "healthy, modem address not answering (not armed)";
         return a0;
@@ -3705,6 +3709,7 @@ struct NetGuard {
       NetAct a = this->incident ? NetAct::BACK_ALERT : NetAct::NONE;
       this->incident = false;
       this->upstream_alerted = this->modem_alerted = false;
+      this->refused = "";  // the next outage alerts its refusal reason again
       this->fail_since = 0;
       this->fail_rounds = 0;
       if (!this->healthy) {  // a new healthy period: probe replies of the previous one are no evidence for it

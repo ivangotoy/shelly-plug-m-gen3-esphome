@@ -1,7 +1,7 @@
 // GET /state.json and GET /trip_trace: the JSON formatters and the two bodies made on the main loop.
 // Part of plug_ext.h (namespace plugext), kept in its own file so the host tests read the real text: tests/ext_glue.py
-// compiles json_num_ and json_off_in_, tests/state_scope.py compiles the body of state_json_ syntax-only, each taken
-// by its signature. The other functions here are compiled only by the image.
+// compiles json_num_ and json_off_in_, tests/state_scope.py runs state_json_ with its formatters against host stubs,
+// each taken by its signature. trip_trace_json_ is compiled only by the image.
 // Only plug_ext.h includes it, with PLUG_GLUE_INSIDE defined; the copy ESPHome includes at file scope is empty.
 #ifdef PLUG_GLUE_INSIDE
 inline void json_str_(std::string &o, const char *key, const std::string &v) {

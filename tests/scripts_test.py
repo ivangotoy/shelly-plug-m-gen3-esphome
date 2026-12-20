@@ -210,6 +210,21 @@ with tempfile.TemporaryDirectory() as tmp:
         r = subprocess.run([sys.executable, "-I", "scripts/plugcheck.py", "metrics", str(sample)],
                            cwd=root, capture_output=True, text=True)
         expect("reject_duplicate_" + why, r.returncode == 1 and "duplicate " + why in r.stdout)
+    # An empty label value is the same series as the label left out (Prometheus data model), in either order; 17
+    # distinct series that each carry unit="" (as the plug's scrape has) pass.
+    for name, extra in (("empty_label_duplicate", 'esphome_sensor_value{id="u",unit="",name="Uptime"} 101\n'),
+                        ("empty_label_duplicate_first", 'esphome_switch_value{name="Relay",unit=""} 1\n')):
+        body = data.replace('esphome_switch_value{name="Relay"} 0\n', "") if name.endswith("first") else data
+        tail = 'esphome_switch_value{name="Relay"} 0\n' if name.endswith("first") else ""
+        sample.write_text(body + extra + tail + "esphome_scrape_complete 1\n")
+        r = subprocess.run([sys.executable, "-I", "scripts/plugcheck.py", "metrics", str(sample)],
+                           cwd=root, capture_output=True, text=True)
+        expect(name, r.returncode == 1 and "duplicate series" in r.stdout)
+    sample.write_text(data + "".join(f'esphome_sensor_value{{id="e{k}",name="E {k}",unit=""}} {k}\n' for k in range(17)) +
+                      "esphome_scrape_complete 1\n")
+    r = subprocess.run([sys.executable, "-I", "scripts/plugcheck.py", "metrics", str(sample)],
+                       cwd=root, capture_output=True, text=True)
+    expect("empty_unit_series_distinct", r.returncode == 0)
 
     # unit file reader
     q = subprocess.run([sys.executable, "-I", str(root / "scripts/unitfile.py"), "curl", str(root / "work/units/u.yaml")],
@@ -413,6 +428,14 @@ with tempfile.TemporaryDirectory() as tmp:
            lg.get("slot") == "app_1" and (cur / "last-good.bin").read_bytes() == image(0xCD, True) and
            len(list((keep / "gen").iterdir())) == 1 and len(list((keep / "receipts").iterdir())) == 1)
     expect("verify_ends_lease", not (root / "lock/shelly-plug-ota.lease").exists())
+    # A re-run whose tunnel fails leaves the receipt in phase verify, not the passed result of the run before it.
+    put(shim / "ssh", "#!/bin/sh\nexit 1\n")
+    r, ups, _ = run("verify.sh")
+    put(shim / "ssh", "#!/bin/sh\nexit 0\n")
+    retry = json.loads(receipt_file.read_text())
+    expect("retry_tunnel_no_stale_success", r.returncode != 0 and not ups and "tunnel" in r.stdout and
+           retry.get("phase") == "verify" and retry.get("transfer") == "committed" and
+           not {"verify", "boot", "slot", "why"} & retry.keys())
     # An upload to an older image (no /state.json) records pre_slot "legacy"; the new image is then checked without
     # the slot comparison and promoted.
     r, ups, gh = run("upload.sh", STATE="404", LAYOUT=legacy)

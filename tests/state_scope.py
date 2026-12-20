@@ -1,9 +1,11 @@
 from pathlib import Path
-import subprocess, sys
-# The real body of state_json_() (GET /state.json), taken from work/glue/state_json.h by its signature up to the
-# closing brace at column 0, compiled syntax-only in its one lexical scope against the real plogic types and stubs of
-# the ESPHome, ESP-IDF and plug_ext.h names it uses. Catches a local name that collides with another declaration in that
-# scope (ext_glue.py compiles only the formatters around it). The target build still owns generated names,
+import json, subprocess, sys, tempfile
+# The real state_json_() (GET /state.json), taken from work/glue/state_json.h by its signature, with its JSON
+# formatters as one slice of that file, compiled in its one lexical scope against the real plogic types and stubs of
+# the ESPHome, ESP-IDF and plug_ext.h names it uses, and executed. Catches a local name that collides with another declaration in that scope
+# (ext_glue.py compiles only the formatters around it), and checks two answers parsed as JSON: a run just started
+# (current_run with its unpriced energy, not partial; no last_run) and the same run completed (last_run with the
+# energy and the decision number of its OFF, no current_run). The target build still owns generated names,
 # preprocessor conditions and the SDK types. One line per test, then "passed N failed M".
 R = Path(__file__).resolve().parent.parent
 src = (R / "work/glue/state_json.h").read_text()
@@ -57,18 +59,59 @@ std::string next_on_text();
 void elf_hex_(char *out, size_t digits);
 uint32_t snap_rev_();
 plogic::Ctx ctx();
-void json_str_(std::string &o, const char *key, const std::string &v);
-void json_num_(std::string &o, const char *key, float v, const char *fmt = "%.2f");
-void json_bool_(std::string &o, const char *key, bool v);
-void json_off_in_(std::string &o, const plogic::Controller &c, uint64_t now);
+Plug &P() { static Plug p{}; return p; }
+Unit &U() { static Unit u{"plugmg3-123456"}; return u; }
+uint64_t now_ms() { return 65000; }
+bool unit_commissioned() { return true; }
+std::atomic<uint32_t> &alloc_failures_() { static std::atomic<uint32_t> n{0}; return n; }
+std::string last_request_text() { return "6 ON by user"; }
+std::string block_reason_text() { return "none"; }
+std::string next_on_text() { return "relay is on"; }
+void elf_hex_(char *out, size_t digits) { std::string(digits, 'b').copy(out, digits); out[digits] = 0; }
+uint32_t snap_rev_() { return 2; }
+plogic::Ctx ctx() { return {}; }
 '''
-r = subprocess.run(["g++", "-std=c++17", "-fsyntax-only", "-I", str(R / "work"), "-x", "c++", "-"],
-                   input=prelude + body + "}  // namespace plugext\n", text=True, capture_output=True)
-if r.returncode == 0:
+helpers = src[src.index("inline void json_str_"):src.index("inline int trip_trace_json_")]
+# The host side of the names declared above, then two answers: a run started at 0 with 1000 pulses of undated energy,
+# read at 65 s, and the same run ended by decision 7 at 65 s.
+tail = r"""}  // namespace plugext
+SensorStub age{0.9f}, *meter_age = &age;
+uint32_t esp_get_minimum_free_heap_size() { return 54244; }
+const esp_partition_t *esp_ota_get_running_partition() { static esp_partition_t p{"app_1"}; return &p; }
+void esphome::get_mac_address_raw(uint8_t *mac) { for (int i = 0; i < 6; i++) mac[i] = i; }
+int main() {
+  using namespace plugext;
+  auto &p = P();
+  p.ctrl.cmd = true;
+  p.receipt.observe(true, 0, p.acct, Source::USER, 6, false);
+  p.acct.add(1000, NAN, false);
+  puts(state_json_().c_str());
+  p.ctrl.cmd = false;
+  p.receipt.observe(false, 65000, p.acct, Source::USER, 7);
+  puts(state_json_().c_str());
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    exe = str(Path(d) / "state")
+    r = subprocess.run(["g++", "-std=c++17", "-I", str(R / "work"), "-x", "c++", "-", "-o", exe],
+                       input=prelude + helpers + body + tail, text=True, capture_output=True)
+    if r.returncode != 0:
+        err = [l for l in r.stderr.splitlines() if "error:" in l]
+        print(r.stderr, end="")
+        print("FAIL state_scope_state_json: " + (err[0] if err else "g++ exit %d" % r.returncode))
+        print("passed 0 failed 1")
+        sys.exit(1)
+    out = subprocess.run([exe], text=True, capture_output=True, check=True).stdout
+a, b = map(json.loads, out.splitlines())
+c = a.get("current_run") or {}
+ok = (a["relay"] and c.get("elapsed_s") == 65 and c.get("partial") is False and c.get("cost_partial") is True
+      and c.get("kwh", 0) > 0 and c["kwh"] == c["unpriced_kwh"] and a["last_run"] is None
+      and not b["relay"] and b["current_run"] is None and b["last_run"]["decision"] == 7
+      and b["last_run"]["kwh"] == c["kwh"])
+if ok:
     print("PASS state_scope_state_json\npassed 1 failed 0")
     sys.exit(0)
-err = [l for l in r.stderr.splitlines() if "error:" in l]
-print(r.stderr, end="")
-print("FAIL state_scope_state_json: " + (err[0] if err else "g++ exit %d" % r.returncode))
+print(out, end="")
+print("FAIL state_scope_state_json: the answers of a started and a completed run")
 print("passed 0 failed 1")
 sys.exit(1)

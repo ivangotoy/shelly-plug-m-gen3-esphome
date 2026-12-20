@@ -58,10 +58,10 @@ case "$PRE_SLOT" in
   legacy) PRE_SLOT="" ;;  # an older image has no /state.json: no slot to compare
   *) echo "FAIL: unknown preflight slot '$PRE_SLOT' (the upload saw no running slot)"; exit 1 ;;
 esac
+receipt phase=verify  # before the network: a failed tunnel leaves no result of an earlier run as current
 tunnel_open -L "127.0.0.1:18081:$PLUG:80"
 get() { curl -sS -m 5 --digest -K "$S/auth" -o "$S/r" -w '%{http_code}' "http://127.0.0.1:18081$1" 2>/dev/null || printf failed; }
 end=$((SECONDS + 420))
-receipt phase=verify
 
 # Poll /state.json until state 2 or 3, or the deadline. Sets upd boot uptime slot of the last good read.
 poll_state() {  # want_elf not_slot

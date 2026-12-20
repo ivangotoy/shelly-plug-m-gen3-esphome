@@ -240,8 +240,10 @@ inline bool prov_commit_staged_(bool *unconfirmed = nullptr) {
 // above every one found (each valid bank's and the selector's when it passes its check; one that fails it carries
 // none), then the selector names it, through the writer of apply_unit (cred_write_set_, same room checks, read-backs
 // and unconfirmed outcome). A power loss before the selector leaves the old state (the same set, the note), after it
-// the repaired one. With no note it writes nothing and answers false with nothing set. The set in use does not change (no restart);
-// staged values and the legacy keys are not touched.
+// the repaired one. With no note it writes nothing and answers false with nothing set. When a valid selector's bank
+// reads valid in the repair's own scan with the selector's generation (the note came from a read error that has
+// passed) it writes nothing and answers false. The set in use does not change (no restart); staged values and the
+// legacy keys are not touched.
 inline bool cred_repair_(bool *unconfirmed = nullptr, bool *nothing = nullptr) {
   if (unconfirmed != nullptr) *unconfirmed = false;
   if (nothing != nullptr) *nothing = false;
@@ -280,27 +282,35 @@ inline bool cred_repair_(bool *unconfirmed = nullptr, bool *nothing = nullptr) {
     ESP_LOGW(PX_TAG, "repair_credentials: inconsistent reads, no write");
   } else {
     // out is scratch for the bank reads here (v points into cur), then holds the new bank.
-    uint32_t top = 0, g = 0;
+    uint32_t top = 0, g = 0, seen[2] = {0, 0};
     bool valid[2];
     for (int k = 0; k < 2; k++) {
       plogic::CredView tmp;
       valid[k] = cred_read_bank_(h, k, out, tmp, g);
+      if (valid[k]) seen[k] = g;
       if (valid[k] && g > top) top = g;
     }
     plogic::CredSel sel{};
     size_t n = sizeof(sel);
-    if (nvs_get_blob(h, CRED_SEL_KEY, &sel, &n) == ESP_OK && n == sizeof(sel) && plogic::cred_sel_ok(sel) &&
-        sel.gen > top) {
-      top = sel.gen;
+    // A valid selector whose bank reads valid now with its generation: the note came from a read error, no write.
+    bool agree = false;
+    if (nvs_get_blob(h, CRED_SEL_KEY, &sel, &n) == ESP_OK && n == sizeof(sel) && plogic::cred_sel_ok(sel)) {
+      agree = valid[sel.bank] && seen[sel.bank] == sel.gen;
+      if (sel.gen > top) top = sel.gen;
     }
-    int target = src == CredSrc::BANK_A ? 1 : src == CredSrc::BANK_B ? 0 : valid[0] && !valid[1] ? 1 : 0;
-    plogic::cred_bank_begin(out, top + 1);
-    size_t at = plogic::CRED_BANK_HDR;
-    for (size_t i = 0; i < plogic::CRED_COUNT; ++i) at = cred_copy_(out, at, v, i);
-    plogic::cred_bank_finish(out, at);
-    ESP_LOGW(PX_TAG, "repair_credentials: %s, rewriting the set of %s", note, cred_src_text(src));
-    ok = cred_write_set_(h, out, at, target, top + 1, cur, "repair_credentials", unconfirmed);
-    if (ok) ESP_LOGI(PX_TAG, "credentials repaired into %s", target ? "bank B" : "bank A");
+    if (agree) {
+      ESP_LOGW(PX_TAG, "repair_credentials: %s, but %s reads valid now, no write", note,
+               sel.bank ? "bank B" : "bank A");
+    } else {
+      int target = src == CredSrc::BANK_A ? 1 : src == CredSrc::BANK_B ? 0 : valid[0] && !valid[1] ? 1 : 0;
+      plogic::cred_bank_begin(out, top + 1);
+      size_t at = plogic::CRED_BANK_HDR;
+      for (size_t i = 0; i < plogic::CRED_COUNT; ++i) at = cred_copy_(out, at, v, i);
+      plogic::cred_bank_finish(out, at);
+      ESP_LOGW(PX_TAG, "repair_credentials: %s, rewriting the set of %s", note, cred_src_text(src));
+      ok = cred_write_set_(h, out, at, target, top + 1, cur, "repair_credentials", unconfirmed);
+      if (ok) ESP_LOGI(PX_TAG, "credentials repaired into %s", target ? "bank B" : "bank A");
+    }
   }
   memset(mem.get(), 0, 2 * B);
   nvs_close(h);

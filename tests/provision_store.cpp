@@ -7,7 +7,8 @@
 // upgrade from legacy keys, the legacy keys left as they were (what an older image in the other slot reads), a failed bank write or bank read-back (not applied, the selector unchanged) and a selector written but not read back
 // (unconfirmed, the next boot reads the new set) or reported failed (unconfirmed). The credential repair (cred_repair_)
 // from a bad selector, an unreadable selected bank and an unreadable legacy key, cut before every step: the old state
-// or the repaired one, an apply then succeeds; nothing written when nothing is wrong. Its safety: the bank in use stays
+// or the repaired one, an apply then succeeds; nothing written when nothing is wrong or when the selected bank
+// reads valid again in the repair's own scan, a selected bank of another generation repaired. Its safety: the bank in use stays
 // byte for byte, a failed bank read-back writes no selector (not unconfirmed), a selector not read back is
 // unconfirmed, too little room writes nothing, the new generation is above the selector's and every valid bank's
 // (also from the legacy keys), and from the legacy keys beside a valid bank A it writes bank B. Built and run by
@@ -93,10 +94,15 @@ int nvs_erase_key(nvs_handle_t, const char *k) {
   return nvs.erase(k) ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
 }
 std::string fail_once;
+int b_errors = 0;  // the next b_errors length reads of cred_b fail
 int get_(const char *k, bool blob, void *out, size_t *n) {
   auto it = nvs.find(k);
   if (it == nvs.end()) return ESP_ERR_NVS_NOT_FOUND;
   if (it->second.blob != blob) return ESP_ERR_NVS_TYPE_MISMATCH;
+  if (out == nullptr && b_errors > 0 && !strcmp(k, "cred_b")) {
+    --b_errors;
+    return ESP_FAIL;
+  }
   if (out == nullptr && fail_once == k) {
     fail_once.clear();
     return ESP_FAIL;
@@ -585,6 +591,37 @@ int main() {
     bool refused = !repair_cut(-1);
     check("repair_transient_selected_bank", staged && refused && fail_once.empty() && !writes &&
           nvs == before && boot_view() == NEWER);
+  }
+  {
+    // The selected bank B fails both reads of the reader (it takes bank A) and reads valid again in the repair's own
+    // scan, with the selector's generation: nothing is written, bank B stays in use.
+    after_one_apply();
+    stage_third();
+    bool staged = apply_cut(-1);
+    auto before = nvs;
+    writes = 0;
+    b_errors = 2;
+    bool nothing = false;
+    bool ok = repair_cut(-1, &nothing);
+    check("repair_selected_bank_readable_again_writes_nothing", staged && !ok && !nothing && !b_errors && !writes &&
+          nvs == before && boot_view() == NEWER,
+          "ok " + std::to_string(ok) + " writes " + std::to_string(writes) + " left " + std::to_string(b_errors) +
+              " " + show(boot_view()));
+    b_errors = 0;
+  }
+  {
+    // A valid selector naming bank B with a generation bank B does not have: the reader takes bank A, the repair
+    // rewrites it into bank B above the selector's generation.
+    after_one_apply();
+    stage_third();
+    apply_cut(-1);  // bank A NEW generation 1, bank B NEWER generation 2, selector B generation 2
+    plogic::CredSel s = plogic::cred_sel_make(1, 3);
+    nvs["cred_sel"] = Item{true, std::string(reinterpret_cast<const char *>(&s), sizeof(s))};
+    bool ok = repair_cut(-1);
+    const char *note;
+    Set b = boot_view(nullptr, &note);
+    check("repair_selected_bank_generation_mismatch", ok && !note[0] && b == NEW && sel_gen() == 4 &&
+          bank_gen("cred_b") == 4, "ok " + std::to_string(ok) + " note '" + note + "' " + show(b));
   }
   repair_sweep("repair_bad_selector", repair_bad_selector, NEWER, NEWER);
   repair_sweep("repair_unreadable_selected_bank", repair_bad_selected_bank, NEW, NEW);

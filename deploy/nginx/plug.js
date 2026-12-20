@@ -56,13 +56,25 @@ async function getJson(path) {
   try { j = await r.json(); } catch (e) {}
   return { ok: r.ok, status: r.status, j };
 }
+// diag of the snapshot: lowest values since the plug's boot, shown as read, never an alarm. A task whose stack was not
+// sampled yet is null and left out (a measured 0 is kept); an older firmware without diag shows "unknown".
+function diagText(d) {
+  if (!d) return "unknown";
+  const stacks = Object.entries(d.stack_min || {}).filter(([, v]) => Number.isFinite(v));
+  const low = stacks.sort((a, b) => a[1] - b[1])[0];
+  return "Heap min " + num(d.heap_min, 0, "B") + ", stack min " + (low ? low[0] + " " + low[1] + " B" : "unknown") +
+    ", allocation failures " + (typeof d.alloc_failures === "number" ? d.alloc_failures : "unknown") +
+    ", longest check gap " + num(d.prot_gap_max_ms, 0, "ms");
+}
 
 function render(s) {
+  if ($("diag")) $("diag").textContent = diagText(s && s.unit === unit ? s.diag : null);  // an older index.html has no row
   const on = $("on");
   if (!s || s.unit !== unit) {
     shown = null;
     on.hidden = true;
     for (const id of ["relay", "off", "current", "run", "power", "voltage", "temperature", "cutoff", "block", "next", "last"]) $(id).textContent = "unknown";
+    $("relay").className = "";  // no on/off colour for an unknown relay; the trip latch banner keeps the last read
     $("unit").textContent = s ? "WRONG UNIT " + s.unit : "unknown";
     return;
   }
@@ -94,6 +106,7 @@ async function refresh() {
     if (!r.ok || !r.j) throw new Error("HTTP " + r.status);
     readAt = Date.now();
     render(r.j);
+    if ($("msg").textContent.startsWith("Plug not reachable: ")) msg("");  // the read error alone, never an ON warning
     if (unknownOn && shown) {
       if (shown.relay || shown.boot !== clickedBoot || shown.rev !== clickedRev) {
         unknownOn = "";

@@ -1,6 +1,7 @@
 // History charts: power of the last hour (10 s means, since reboot), 48 hours, 62 days and 24 months from
 // GET /history.json?series=power|hour|day|month, one series at a time, and the last load steps and the energy of the
-// last completed minutes (power answer) as text. Inline SVG only, no external resources.
+// last completed minutes and the highest 15 min mean of the power bins (power answer) and the last 7 closed days
+// against the 7 before them (day answer) as text. Inline SVG only, no external resources.
 // Loaded by web_server js_include on the main page (a section at the end) and by the GET /history page.
 // Missing buckets (the plug was off or had no valid time) are gaps, not zero; partial buckets are lighter. A minute
 // without energy data reads "no data", or "cleared" with the reason when the last clear of the minute log dropped it
@@ -18,6 +19,10 @@
   if (!page) document.body.appendChild(box);
 
   const pad2 = (n) => String(n).padStart(2, "0");
+  const fixed = (x, d) => {  // x with d decimals; a value that rounds to zero prints without a minus sign
+    const t = x.toFixed(d);
+    return Number(t) === 0 ? t.replace("-", "") : t;
+  };
   const W = 900, H = 160, TOP = 12, BOTTOM = 20;
   const MISSING = 1, PARTIAL = 2, CLIPPED = 2;
 
@@ -62,6 +67,16 @@
     const link = '<a download="plug-' + series + '.csv" href="data:text/csv;charset=utf-8,' + encodeURIComponent(csv) + '">CSV</a>';
     el.innerHTML = head(title, totK.toFixed(3) + " kWh, " + totE.toFixed(2) + " EUR" + (miss ? ", " + miss + " without data" : "")) +
       '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img">' + svg + "</svg>" + link;
+    // Days: the last 7 closed days minus the 7 before them, from 14 days in a row before the newest row (open, or
+    // stale), none partial, flagged or without data; the stored cost, not repriced at today's tariff.
+    if (series === "day") {
+      const days = items.slice(-15, -1);
+      const ok = days.length === 14 && days.every((b, i) => b.f === 0 && b.k > 0 &&
+        b.k === items[items.length - 1].k - 14 + i && Number.isFinite(b.kwh) && Number.isFinite(b.eur));
+      const delta = (k) => days.reduce((sum, b, i) => sum + (i < 7 ? -b[k] : b[k]), 0);
+      el.innerHTML += "<div>Last 7 closed days minus previous 7 " + (ok ?
+        fixed(delta("kwh"), 3) + " kWh, " + fixed(delta("eur"), 2) + " EUR" : "incomplete") + "</div>";
+    }
   }
 
   // Power line: one point per 10 s bin, broken at missing bins. Signed axis (negative watts below the zero line);
@@ -93,6 +108,23 @@
       }
     });
     const zero = yOf(0).toFixed(1);
+    // The highest 15 min mean: 90 bins of 10 s in a row, each with at least 4 of the nominal 5 readings and no flag (a
+    // gap, a clipped, sparse or non-finite bin starts the window again); integer tenths of a watt, the sign kept, the
+    // latest of equal peaks, its end counted back from the newest closed bin. For comparing loads, no billing or
+    // protection role.
+    let run = 0, sum = 0, best = -Infinity, end = 0;
+    for (let i = 0; d.step_s === 10 && i < n; i++) {
+      const b = d.items[i];
+      if (!b || b[2] !== 0 || !(b[1] >= 4) || !Number.isFinite(b[0])) {
+        run = sum = 0;
+        continue;
+      }
+      sum += Math.round(b[0] * 10);
+      if (++run > 90) sum -= Math.round(d.items[i - 90][0] * 10);
+      if (run >= 90 && sum >= best) { best = sum; end = i; }
+    }
+    const demand = best === -Infinity ? "insufficient data" :
+      fixed(best / 900, 1) + " W, ending " + (n - 1 - end) * 10 + " s before the last bin closed";
     const mins = Math.round((n * d.step_s) / 60);
     // Load steps: times since the plug's current boot and their age from its uptime, valid without a synced clock.
     const dur = (ms) => {
@@ -130,7 +162,8 @@
       hi.toFixed(0) + ' W</text><text x="2" y="' + (Number(zero) - 2).toFixed(1) + '" font-size="10" fill="currentColor">0 W</text>' +
       (lo < 0 ? '<text x="2" y="' + (H - BOTTOM - 2) + '" font-size="10" fill="currentColor">' + lo.toFixed(0) + " W</text>" : "") +
       "</svg>" + (steps ? '<div style="font-size:.85em">Load steps (at least 25 W, since boot):<ul style="margin:2px 0">' +
-      steps + "</ul></div>" : "") + energy;
+      steps + "</ul></div>" : "") + energy +
+      "<div>Highest 15 min mean (at least 4 samples per bin) " + demand + "</div>";
   }
 
   const get = async (s) => {

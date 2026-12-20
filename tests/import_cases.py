@@ -20,6 +20,8 @@ template<class F> std::string build_json(F fn){
 #else
 struct JsonObject;
 struct JsonArray {void add(const std::string&){}};
+// The "check" string of the answer, kept so that build_json gives it back as the real library would.
+static std::string response_check;
 struct JsonVariant {
   std::string s;
   char type=0;
@@ -27,6 +29,8 @@ struct JsonVariant {
   template<class T> bool is()const{return false;}
   template<class T> T as()const;
   template<class T> T to(){return {};}
+  bool check_field=false;
+  JsonVariant& operator=(const char *v){if(check_field) response_check=v; return *this;}
   JsonVariant& operator=(bool){return *this;}
 };
 struct JsonPair {
@@ -44,6 +48,7 @@ struct JsonObject {
   auto begin(){return members().begin();}
   auto end(){return members().end();}
   JsonVariant operator[](const char* k){
+    if(which=='o') return {"",0,strcmp(k,"check")==0};
     for(auto &p:members()) if(p.k==k) return p.v;
     return {};
   }
@@ -57,7 +62,10 @@ template<> JsonObject JsonVariant::as<JsonObject>()const{return {type=='o'?'f':c
 struct JsonDocument {template<class T> T as()const{return T{'r'};}};
 namespace json {
 JsonDocument parse_json(const uint8_t*,size_t){return {};}
-template<class F> std::string build_json(F fn){fn(JsonObject{'o'}); return {};}
+template<class F> std::string build_json(F fn){
+  response_check.clear(); fn(JsonObject{'o'});
+  return response_check.empty() ? "{}" : std::string("{\"check\":\"")+response_check+"\"}";
+}
 }
 #endif
 namespace test_import {
@@ -151,7 +159,16 @@ int check_case(int k,bool apply=false,const char* unitname="plugmg3",const char*
   if(k==10)d={{"power_limit",{"200",'n'}}};
 #endif
   std::string out;
-  if(!apply) return settings_import_(body,false,out,from);
+  // A check that passes answers its digest as "check", the token an apply sends back.
+  if(!apply){
+    int code=settings_import_(body,false,out,from);
+    if(code==200){
+      char expected[9];
+      snprintf(expected,sizeof(expected),"%08lx",(unsigned long)settings_check_digest_());
+      if(out.find(std::string("\"check\":\"")+expected+"\"")==std::string::npos) return -1;
+    }
+    return code;
+  }
   // An apply goes with the digest of its check.
   int c=settings_import_(body,false,out,from);
   if(c!=200) return settings_import_(body,true,out,from,1);

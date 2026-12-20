@@ -21,7 +21,8 @@ Runs inside the ESPHome image (aioesphomeapi). Modes:
 The values are never printed. Usage:
   provision.py --unit /config/work/units/plugmg3.yaml --host 127.0.0.1 [--port 6053] [--no-apply] [--force]
                [--enroll | --clear-key | --repair-credentials]
-A commissioned unit with the expected name is left alone unless --force is given.
+A commissioned unit with the expected name is left alone unless --force is given. Nothing is sent (exit 1, also with
+--force) when "Commissioned" is not read as on or off or "Unit ID" is not the unit's name.
 """
 
 import argparse
@@ -119,7 +120,7 @@ async def states(cli, names, wait=15):
 
     def on_state(s):
         n = keys.get(s.key)
-        if n is not None and hasattr(s, "state"):
+        if n is not None and hasattr(s, "state") and not getattr(s, "missing_state", False):
             got[n] = s.state
             if len(got) == len(keys):
                 done.set()
@@ -199,7 +200,13 @@ async def main():
         # apply_unit needs the relay off; a new unit is enrolled with the relay off (the button press opened the API).
         await cli.disconnect()
         fail("enrollment: the relay is not off")
-    if not a.force and got.get("Commissioned") is True and got.get("Unit ID") == unit["name"]:
+    # A state read that timed out gives only part of the states: no value is sent on an unknown commissioning state
+    # or Unit ID, also with --force (a new unit publishes "Commissioned" off and its name as "Unit ID").
+    if type(got.get("Commissioned")) is not bool or got.get("Unit ID") != unit["name"]:
+        await cli.disconnect()
+        fail(f"commissioning state unknown or Unit ID not {unit['name']} (Commissioned {got.get('Commissioned')}, "
+             f"Unit ID {got.get('Unit ID')}), no values sent")
+    if not a.force and got["Commissioned"]:
         await cli.disconnect()
         print(f"unit {unit['name']} already commissioned (--force sends the values again)")
         return

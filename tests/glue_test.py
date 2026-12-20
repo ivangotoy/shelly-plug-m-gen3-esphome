@@ -2,9 +2,9 @@ from pathlib import Path
 import tempfile, os, subprocess
 # The glue of plug_ext.h is compiled from its fragments under work/glue (no text extraction). SSH and the
 # scrape handler are still taken from their component sources, the result branch of alert_pump_, the NVS count
-# (nvs_tick_, before a history slot), the boot line of the relay the boot report says was wanted, the boot lines
-# that seed a run kept on through the upload restart, the boot lines of the update check record and shutdown() from
-# plug_ext.h.
+# (nvs_tick_, before a history slot), eval_protection_ with on_power up to it and on_temperature, the boot line of
+# the relay the boot report says was wanted, the boot lines that seed a run kept on through the upload restart, the
+# boot lines of the update check record and shutdown() from plug_ext.h.
 def extract_ssh(name):
     return extract(name,Path("work/components/ssh_console/ssh_console.cpp").read_text())
 def extract_prom(name):
@@ -30,6 +30,11 @@ boot_wanted = pext[wanted_at:pext.index("\n", wanted_at) + 1]
 upd_boot_at = pext.index("  bool upd_changed = false;")
 upd_boot_lines = pext[upd_boot_at:pext.index("\n", pext.index('p.upd_why = "restart during the check";', upd_boot_at)) + 1]
 ssh_state = sshh[sshh.index("  // One request of the console to the main loop"):sshh.index("\n", sshh.index("  uint32_t restart_at_{0};")) + 1]
+# cmd_relay with a hook (preempt) right after it took its request, before it reads the restart flag.
+relay_src = extract_ssh("int SSHConsole::cmd_relay(")
+point = "Request &r = off ? console->relay_stop_ : console->relay_start_;"
+assert relay_src.count(point) == 1
+relay_src = relay_src.replace(point, point + " if (preempt) preempt();")
 src = r'''
 #include "test_logic.cpp"
 #include <atomic>
@@ -127,6 +132,9 @@ struct Fixture {
   Mail remote{}; bool pair_import=false; number::Number* revert_n=nullptr; float revert_v=0;
   bool booted=true, safe_mode=false, led_have=false; uint64_t enroll_until=0;
   bool nvs_known=false; unsigned nvs_used=0, nvs_free=0;
+  struct {uint64_t prot_last_ms=0; uint32_t prot_gap_max_ms=0;} diag;
+  uint8_t prev_faults=0; TripTrace trace;
+  bool fv_set=true, fi_set=true; float fv=230, fi=0;
   Inputs in{}; Protection prot{}; Controller ctrl{}; MockIo io{};
   uint64_t on_since=0, net_grace_until=0; LoadAbsent labs{}; RunMin run_min{}; LoadLearn learn=learn_blank();
   Standby standby{}; DoneDetector done{}; Pref learn_pref,upd_pref,net_pref,cnt_pref;
@@ -410,6 +418,53 @@ void pair_at(uint64_t ms,float v=230,float w=0,float temp=40){
   f.prot.evaluate(f.in,limits(),t);
 }
 bool close_now(){return f.ctrl.request(true,Source::USER,t,ctx(),f.io).accepted;}
+namespace timeout_edges {
+Number voltage_auto_recovery{0}, ntc_adc{1};
+int alerts=0; std::string alert_title;  // the alerts eval_protection_ sends and the title of the last one
+void alert(const char *title,const char*,bool,bool){alerts++; alert_title=title;}
+''' + extract('inline void eval_protection_(',pext) + extract('inline void on_temperature(',pext) + \
+    extract('inline void on_power(',pext).split('  plogic::Ctx c = ctx();')[0] + r'''
+}
+// A meter frame (or, temp, a temperature) that comes exactly at its time limit after the last one, or 1 ms after it,
+// before a 1 s tick saw the gap. The relay is on (a trip: latched, one pin write, one trip counted, one alert), or off
+// with a pending power cycle return or a pending timed ON (cancelled, one "meter fault" alert, no pin write).
+enum class Gap {RELAY_ON, CYCLE_RETURN, TIMED_ON};
+void run_gap(bool temp, Gap g=Gap::RELAY_ON){
+  for(int late : {0,1}){
+    pair_at(20000); alerts=0; alert_title.clear();
+    if(g==Gap::TIMED_ON){
+      Ctx c=ctx(); CHECK(f.ctrl.start_timer(true,60000,t,f.io,&c).accepted && f.ctrl.tmr_active);
+    } else {
+      CHECK(close_now());
+      if(g==Gap::CYCLE_RETURN) CHECK(f.ctrl.power_cycle(Source::USER,20000,t,ctx(),f.io).accepted && f.ctrl.ret_active);
+    }
+    int pins=f.io.pin_on+f.io.pin_off;
+    t+=temp?15000:5000;
+    if(temp) for(uint64_t ms=22000;ms<=34000;ms+=2000){
+      f.in.on_frame(231,0,0,ms); eval_protection_(ms);
+    }
+    eval_protection_(t);
+    CHECK(f.ctrl.cmd==(g==Gap::RELAY_ON) && alerts==0);
+    t+=late;
+    if(temp) on_temperature(40); else on_power(0);
+    CHECK(alerts==late && (!late || alert_title=="meter fault"));
+    if(g==Gap::RELAY_ON){
+      CHECK(f.ctrl.cmd==!late && f.ctrl.latched()==bool(late) && f.cnt.trips==unsigned(late));
+      CHECK(!late || ((f.ctrl.rec.trip_bits & F_METER) && f.io.pin_off==1));
+    } else {
+      CHECK(!f.ctrl.cmd && !f.ctrl.latched() && f.cnt.trips==0 && f.io.pin_on+f.io.pin_off==pins);
+      CHECK(g==Gap::CYCLE_RETURN ? f.ctrl.ret_active==!late && bool(f.ctrl.rec.reserved & RF_RETURN_PENDING)==!late
+                                 : f.ctrl.tmr_active==!late);
+    }
+  }
+}
+TEST(frame_gap_before_tick){run_gap(false);}
+TEST(temp_gap_before_tick){run_gap(true);}
+TEST(frame_gap_cancels_power_cycle_return){run_gap(false,Gap::CYCLE_RETURN);}
+TEST(temp_gap_cancels_power_cycle_return){run_gap(true,Gap::CYCLE_RETURN);}
+TEST(frame_gap_cancels_timed_on){run_gap(false,Gap::TIMED_ON);}
+TEST(temp_gap_cancels_timed_on){run_gap(true,Gap::TIMED_ON);}
+}
 // The automatic switch-on after a pure voltage trip stays (option, off by default);
 // every other trip, a trip taken with the option off and a recovery whose save fails stay latched.
 TEST(ctrl_latch_survives_good_voltage){
@@ -757,6 +812,49 @@ TEST(net_observe_only_counts_first_failure){
   CHECK(f.cnt.net_lost==1 && f.io.pin_off==0 && alert_titles.size()==1);
   CHECK(last_alert_body.find("10 min")==std::string::npos);
   net_permit.state=1;
+}
+// A refusal from the first failed round (observe only, not armed, relay off): every outage gets its reason, a
+// healthy round between two outages with the same reason does not drop it, each outage counts once.
+TEST(net_refusal_repeats_per_incident){
+  for(int mode=0;mode<3;mode++){
+    f=Fixture{}; net_mode_idx=2; net_permit.state=mode!=0; alert_titles.clear();
+    ntp_time.valid=true; f.sched.clock=ClockState::SYNCED;
+    auto &np=npinger();
+    for(int i=0;i<5;i++){
+      f.net.armed=mode==2;
+      np.running=true; np.idx=4; np.ok[0]=true;
+      np.ok[1]=np.ok[2]=np.ok[3]=i==2;
+      net_tick_(330000+30000*i);
+    }
+    CHECK(f.cnt.net_lost==2 && !f.io.pin_off);
+    CHECK(alert_titles==std::vector<std::string>{"modem cycle refused","network back","modem cycle refused"});
+    CHECK(last_alert_body.find(mode==0?"no permission":mode==1?"not armed":"relay off")!=std::string::npos);
+  }
+  net_permit.state=1;
+  // The outage also ends with the probes answering while the modem address does not.
+  Probe p;
+  CHECK(p.run(round_modem_down(),false)==NetAct::REFUSED && p.run(round_modem_down(),false)==NetAct::NONE);
+  CHECK(p.run({true,false,true,true})==NetAct::BACK_ALERT && p.run(round_modem_down(),false)==NetAct::REFUSED);
+}
+// A refusal that comes only after the 10 min qualification (armed, permitted, relay on, no valid clock): the second
+// outage gets the reason again after its "modem not answering"; each outage counts once.
+TEST(net_refusal_after_qualifying_repeats_per_incident){
+  Probe trace; trace.arm();
+  pair_at(trace.ms); CHECK(close_now());
+  f.net=trace.g; f.net_budget=trace.b; net_mode_idx=2; net_permit.state=1; alert_titles.clear();
+  ntp_time.valid=false;
+  auto &np=npinger(); uint64_t ms=trace.ms;
+  auto round=[&](bool up){
+    ms+=30000; np.running=true; np.idx=4; np.ok[0]=true; np.ok[1]=np.ok[2]=np.ok[3]=up; net_tick_(ms);
+  };
+  for(int i=0;i<25;i++) round(false);
+  round(true);
+  for(int i=0;i<25;i++) round(false);
+  CHECK(alert_titles==std::vector<std::string>{"modem not answering","modem cycle refused","network back",
+                                               "modem not answering","modem cycle refused"});
+  CHECK(last_alert_body.find("attempt history unknown (clock)")!=std::string::npos);
+  CHECK(f.cnt.net_lost==2 && f.ctrl.cmd && !f.io.pin_off);
+  ntp_time.valid=true;
 }
 TEST(no_open_after_failed_sync){
   Probe trace; trace.arm();
@@ -1339,6 +1437,7 @@ TEST(SSH_idle_releases_session){
 // can no longer be done.
 namespace sshrestart {
 std::atomic<uint32_t> now{0};
+std::function<void()> preempt;
 std::atomic<int> delays{0};
 std::function<void()> on_delay, on_millis, on_guard, on_perform;
 uint32_t millis(){
@@ -1387,7 +1486,7 @@ void SSHConsole::snapshot_(){
 }
 ''' + extract_ssh("void SSHConsole::loop()") + extract_ssh("bool SSHConsole::claim_(") + \
       extract_ssh("void SSHConsole::answered_(") + extract_ssh("SSHConsole::Wait SSHConsole::await_(") + \
-      extract_ssh("int SSHConsole::cmd_restart(") + extract_ssh("int SSHConsole::cmd_relay(") + \
+      extract_ssh("int SSHConsole::cmd_restart(") + relay_src + \
       extract_ssh("int SSHConsole::cmd_led(") + r'''
 int asks=0, restarts=0;
 const char *answer=nullptr;
@@ -1550,8 +1649,8 @@ TEST(SSH_relay_start_claimed_at_the_timeout_is_outcome_unknown){
   reset_relay();
 }
 // A relay request the loop finds posted when the restart is due is done first (a toggle that switches off is posted
-// as a start): the restart waits for the next loop. Posted here by hand, as the console no longer posts a relay
-// command once the restart is scheduled; only a post whose withdrawal the loop's claim beat can still be there.
+// as a start): the restart waits for the next loop. Posted here by hand: a command admitted before the restart was
+// scheduled and still with the loop when the restart is due.
 TEST(SSH_toggle_off_before_due_restart){
   reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
   c.relay_->state=true;
@@ -1570,6 +1669,18 @@ TEST(SSH_toggle_off_before_due_restart){
   on_relay=nullptr;
   reset_relay();
 }
+// The same for an OFF the console left to the loop at its timeout (LEFT): done first, the restart in the next loop.
+TEST(SSH_left_stop_before_due_restart){
+  reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
+  c.relay_->state=true; on_delay=[&]{c.loop();};
+  CHECK(run(c)==0);
+  now+=310;
+  c.relay_stop_.phase.store(SSHConsole::Phase::PHASE_LEFT);
+  c.loop();
+  CHECK(!c.relay_->state && !restarts && actions==std::vector<int>{0});
+  c.loop(); CHECK(restarts==1);
+  reset_relay();
+}
 TEST(SSH_stop_before_due_restart){
   reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
   c.relay_->state=true;
@@ -1584,6 +1695,26 @@ TEST(SSH_stop_before_due_restart){
   CHECK(!c.relay_->state && !restarts && actions==std::vector<int>{0});
   c.loop();
   CHECK(restarts==1);
+  reset_relay();
+}
+// The loop runs (on a second thread, restart due) while the console is between taking its request and reading the
+// restart flag: it neither runs the command nor restarts, the command is refused and the restart follows.
+TEST(SSH_preempt_restart_guard){
+  for(const char *arg : {"on","toggle","off"}){
+    reset_relay(); SSHConsole c; c.restart_request_=&guard; c.relay_request_=controller(c);
+    bool initial=std::string(arg)=="off";
+    c.relay_->state=initial;
+    on_delay=[&]{c.loop();};
+    CHECK(run(c)==0 && c.restart_pending_.load());
+    c.out.clear(); now+=310;
+    bool paused=false;
+    preempt=[&]{paused=true; std::thread loop([&]{c.loop();}); loop.join();};
+    int rc=relay(c,arg);
+    preempt=nullptr;
+    CHECK(paused && rc==1 && has(c.out,"a restart is scheduled"));
+    CHECK(actions.empty() && c.relay_->state==initial && !restarts);
+    c.loop(); CHECK(restarts==1);
+  }
   reset_relay();
 }
 // Once a restart is scheduled a relay command (off, on, toggle) is refused and not posted: the restart cannot take
@@ -2090,6 +2221,18 @@ TEST(minute_energy_gets_the_accounting_delta){
   f.sched.clock=ClockState::STEPPED_BACK; t=22000; on_energy(float(9/PULSES_PER_KWH));
   CHECK(minute_calls==n+4 && minute_call.d==1 && !minute_call.dated && minute_call.back && f.acct.x.unpriced==4);
   ntp_time.timestamp=1798754400;
+}
+// The clock stepped behind the UTC minute the scheduler last processed, before the next schedule tick has seen it
+// (its state still "synced"): the acquisition is undated (lifetime total and unpriced only, no day energy, no cost)
+// and goes to the minute energy as a step back. The processed minute itself is not behind: dated and priced.
+TEST(step_back_before_schedule_tick){
+  f=Fixture{}; t=16000; ntp_time.valid=true; f.acct.roll(2027,1,1);
+  f.sched.clock=ClockState::SYNCED; f.sched.hw_min=ntp_time.timestamp/60+1;
+  f.ec.feed(0,t-2000); on_energy(float(5/PULSES_PER_KWH));
+  CHECK(f.acct.c.pulses==5 && f.acct.x.unpriced==5 && f.acct.c.cost==0);
+  CHECK(minute_call.back && !minute_call.dated && f.acct.kwh_today()==0);
+  f.sched.hw_min=ntp_time.timestamp/60; t=18000; on_energy(float(10/PULSES_PER_KWH));
+  CHECK(f.acct.c.pulses==10 && f.acct.x.unpriced==5 && f.acct.c.cost>0 && minute_call.dated && !minute_call.back);
 }
 TEST(budget_both_stages){
   f=Fixture{}; t=16000; ntp_time.valid=true; monthly_budget.state=10.0f;
