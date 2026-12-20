@@ -7,6 +7,19 @@ inline void slot_name_(char kind, uint32_t slot, char *b) { snprintf(b, 8, "%c%0
 inline bool write_slot_(char kind, uint32_t n, const plogic::Bucket &bk, bool recount = true) {
   auto &h = hist();
   if (!h.nvs_ok || bk.key == 0) return false;
+  // The conversion (recount false) leaves a sealed slot of the same or a newer bucket intact: a run repeated after an
+  // incomplete one must not overwrite what the live history wrote since. A read error other than not found: not
+  // written, so the conversion stays incomplete and is tried again at the next boot.
+  if (!recount) {
+    char prior[8];
+    slot_name_(kind, bk.key % n, prior);
+    plogic::SlotRec r{};
+    size_t len = sizeof(r);
+    auto rc = nvs_get_blob(h.nvs, prior, &r, &len);
+    if (rc != ESP_OK && rc != ESP_ERR_NVS_NOT_FOUND) return false;
+    if (rc == ESP_OK && len == sizeof(r) && plogic::slot_ok(r, bk.key % n, n) && r.b.key >= bk.key)
+      return true;
+  }
   // The control records keep their room. The whole slot (header, index and data entry) must fit above the
   // reserve; with the free count not known, the slot is not written. Counted now: other writers (credentials,
   // preferences) may have used entries since the last count. recount false (the conversion at setup, counted just
@@ -37,7 +50,8 @@ inline bool write_slot_(char kind, uint32_t n, const plogic::Bucket &bk, bool re
 inline void convert_v1_() {
   auto &h = hist();
   uint8_t done = 0;
-  if (!h.nvs_ok || nvs_get_u8(h.nvs, "conv", &done) == ESP_OK) return;
+  // Only when the marker is not found: a read error is not taken as "not converted".
+  if (!h.nvs_ok || nvs_get_u8(h.nvs, "conv", &done) != ESP_ERR_NVS_NOT_FOUND) return;
   if (!P().nvs_known) return;  // tried again at the next boot; known: counted just before (setup), not again per slot
   auto pref = global_preferences->make_preference<HistData>(fnv1_hash("plug_history"), true);
   static HistData old;
@@ -58,7 +72,7 @@ inline void convert_v1_() {
     }
   }
   // The marker only after every slot is written; otherwise the conversion runs again at the next boot (the
-  // slots it writes again carry the same values).
+  // conversion leaves equal or newer sealed slots intact).
   if (nh + nd != want) {
     ESP_LOGW(PX_TAG, "history: conversion incomplete (%d of %d slots), tried again at the next boot", nh + nd, want);
     return;

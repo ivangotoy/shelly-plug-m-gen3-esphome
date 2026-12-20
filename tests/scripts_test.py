@@ -467,6 +467,13 @@ with tempfile.TemporaryDirectory() as tmp:
     r, ups, gh = run("verify.sh", UPD="3")
     expect("verify_recovery_uses_current_generation", r.returncode != 0 and len(ups) == 1 and
            (out / "last-good.bin").read_bytes() == image(0xAB, True))
+    put(shim / "ssh", '#!/bin/sh\ncase "$*" in *18081*) test ! -s "$TRACE" ;; esac\n')
+    r, ups, _ = run("verify.sh", UPD="3")
+    put(shim / "ssh", "#!/bin/sh\nexit 0\n")
+    result = json.loads(receipt_file.read_text())
+    expect("recovery_tunnel_unverified", r.returncode != 0 and len(ups) == 1 and
+           "tunnel" in r.stdout and result.get("recovery") == "unverified" and
+           json.loads((out / "recovery-receipt.json").read_text()).get("transfer") == "committed")
     # The recovery is confirmed only by the full ELF of the kept image in a slot other than the one the recovery
     # upload's preflight saw; an answer of an older image (no /state.json) never confirms it.
     for mode, verdict in (("prefix", "unverified"), ("same", "unverified"),

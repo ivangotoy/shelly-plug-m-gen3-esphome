@@ -46,6 +46,24 @@ groups:
         annotations:
           summary: "{{ $labels.unit_id }}: expected unit has no scrape target"
 
+      - alert: ShellyPlugNearLimit
+        expr: >
+          max by (job,instance,unit_id) (
+            (abs(esphome_sensor_value{job="shelly-plug-m-gen3",name="Power"})
+             / on(job,instance,unit_id) (esphome_number_value{job="shelly-plug-m-gen3",name="Power limit"} > 0) >= 0.9)
+            or
+            (esphome_sensor_value{job="shelly-plug-m-gen3",name="Current"}
+             / on(job,instance,unit_id) (esphome_number_value{job="shelly-plug-m-gen3",name="Current limit"} > 0) >= 0.9)
+          )
+          and on(job,instance,unit_id) (esphome_switch_value{job="shelly-plug-m-gen3",name="Relay"} == 1)
+          and on(job,instance,unit_id) (up{job="shelly-plug-m-gen3"} == 1)
+          and on(job,instance,unit_id) (esphome_scrape_complete{job="shelly-plug-m-gen3"} == 1)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: power or current at 90% of its limit for 10 min with the relay on"
+
       # Low memory or stack (the published diagnostics; the stack minimum holds for the boot): one alert per series.
       - alert: ShellyPlugMemoryLow
         expr: >

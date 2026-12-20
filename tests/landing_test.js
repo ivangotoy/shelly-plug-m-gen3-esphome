@@ -7,7 +7,8 @@
 // nothing), the unknown ON warning is kept by a read of another unit or one with the relay off at the clicked revision
 // and replaced by the relay read once a read shows the relay on or another revision, a nonce answer without a nonce
 // of 16 hex digits is not posted, "Next OFF", "Last run" and "Since boot" (unknown for a wrong unit, a failed read,
-// no diag or null fields; an older index.html without the row still shows the read).
+// no diag or null fields; an older index.html without the row still shows the read), the "Since mark" split of the
+// current run (page only, GET reads, dropped at a new revision or boot; an older index.html without it still works).
 "use strict";
 const vm = require("vm");
 const fs = require("fs");
@@ -49,6 +50,53 @@ async function main() {
   check("poll_recovers", down && !err.get("msg").textContent && err.get("relay").textContent === "ON" &&
     err.get("relay").className === "on" && err.get("latched").style.display === "none",
     JSON.stringify([down, err.get("msg").textContent, err.get("relay").className]));
+  // The mark: seconds and Wh of the current run since a chosen reading, kept on the page only (reads stay GET); a new
+  // revision or boot drops it.
+  const m = page();
+  const read = async (rev, elapsed_s, kwh, boot = "abcd") => {
+    m.pending.at(-1).ok(answer({ ...state(true, rev), boot,
+      current_run: { elapsed_s, kwh, cost_eur: 0, unpriced_kwh: 0 } }));
+    await flush();
+    m.poll();
+    return m.get("delta").textContent;
+  };
+  await read(3, 20, 1);
+  m.get("mark").click?.();
+  const gain = await read(3, 80, 1.03);
+  const reset = await read(4, 85, 1.04);
+  m.get("mark").click?.();
+  const booted = await read(4, 100, 1.05, "ef01");
+  check("meter_mark", gain === "60 s, about 30 Wh" && reset === "none" && booted === "none" &&
+    m.pending.length === 5 && m.pending.every(x => x.method === "GET"), gain);
+  // The relay going off or a failed read drops it too, and a click while off sets none.
+  const d = page();
+  const next = async (a) => {
+    settle(d.pending.at(-1), a);
+    await flush();
+    d.poll();
+    return d.get("delta").textContent;
+  };
+  const run = (on, elapsed_s, kwh) => answer({ ...state(on, 7), boot: "abcd",
+    current_run: on ? { elapsed_s, kwh, cost_eur: 0, unpriced_kwh: 0 } : null });
+  await next(run(true, 10, 2));
+  d.get("mark").click?.();
+  const marked = await next(run(true, 40, 2.01));
+  const off = await next(run(false));
+  d.get("mark").click?.();
+  const back = await next(run(true, 50, 2.02));
+  d.get("mark").click?.();
+  const lost = await next(new Error("offline"));
+  const after = await next(run(true, 60, 2.03));
+  check("meter_mark_dropped", JSON.stringify([marked, off, back, lost, after]) ===
+    JSON.stringify(["30 s, about 10 Wh", "none", "none", "none", "none"]), JSON.stringify([marked, off, back, lost, after]));
+  // The controls are in index.html; an older index.html without them still shows the read.
+  const older = page(["mark", "delta"]);
+  older.pending[0].ok(answer({ ...state(true, 1), current_run: { elapsed_s: 5, kwh: 1, cost_eur: 0, unpriced_kwh: 0 } }));
+  await flush();
+  const markHtml = fs.readFileSync(path.join(__dirname, "..", "deploy", "nginx", "index.html"), "utf8");
+  check("meter_mark_older_page", markHtml.includes('<button id="mark" hidden>') &&
+    markHtml.includes('<span id="delta">') && older.get("relay").textContent === "ON",
+    older.get("relay").textContent);
   const live = page();
   live.pending[0].ok(answer({ ...state(true, 2), current_run: { elapsed_s: 65, kwh: 0.12,
     cost_eur: 0.014, partial: true, cost_partial: true, unpriced_kwh: 0.01 } }));

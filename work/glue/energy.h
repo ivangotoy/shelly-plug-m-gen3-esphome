@@ -54,6 +54,7 @@ inline void on_energy(float kwh) {
   if (dated) period_check_(t);
   p.price = dated ? price_at_(t) : NAN;
   p.acct.add(d, p.price, dated);
+  if (d && dated && p.sched.clock == plogic::ClockState::SYNCED) hist_ns::collect_(t);
   hist_ns::energy_minute(ms, (int64_t) t.timestamp, dated, back, d);
 }
 #endif  // PLUG_GLUE_INSIDE

@@ -127,9 +127,10 @@ def report(frames, stack):
 
 def ssh_stack_floor_ok(root):
     # The SSH task allocation of the component source (host tests only: the build check sees no work/ directory).
-    found = re.findall(r'^static const size_t SSH_TASK_STACK_SIZE = (\d+);$',
-                       (root / 'work/components/ssh_console/ssh_console.cpp').read_text(), re.M)
-    return len(found) == 1 and int(found[0]) - SSH_PEAK >= SSH_HEADROOM
+    cpp = (root / 'work/components/ssh_console/ssh_console.cpp').read_text()
+    found = re.findall(r'^static const size_t SSH_TASK_STACK_SIZE = (\d+);$', cpp, re.M)
+    arg = re.findall(r'xTaskCreate\(\s*&SSHConsole::task_entry_,\s*"ssh_console",\s*([^,]+),', cpp)
+    return arg == ['SSH_TASK_STACK_SIZE'] and len(found) == 1 and int(found[0]) - SSH_PEAK >= SSH_HEADROOM
 
 
 def collect(build):

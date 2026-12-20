@@ -110,7 +110,7 @@ inline std::string state_json_() {
   json_num_(o, "voltage_v", fresh ? p.in.v : NAN, "%.1f");
   json_num_(o, "current_a", fresh ? p.in.i : NAN, "%.3f");
   json_num_(o, "temp_c", p.in.temp_valid && now - p.in.temp_ms <= plogic::TEMP_FRESH_MS ? p.in.t : NAN, "%.1f");
-  json_num_(o, "meter_age_s", id(meter_age).state, "%.1f");
+  json_num_(o, "meter_age_s", p.in.frames ? (float) (now - p.in.frame_ms) / 1000.0f : NAN, "%.1f");
   o += "\"diag\":{";
   snprintf(b, sizeof(b), "\"loop_max_ms\":%u,\"heap_min\":%u,", (unsigned) p.diag.loop_max_ms,
            (unsigned) esp_get_minimum_free_heap_size());

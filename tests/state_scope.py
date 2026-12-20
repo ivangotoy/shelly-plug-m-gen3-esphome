@@ -13,7 +13,7 @@ sig = "inline std::string state_json_()"
 i = src.index(sig)
 body = src[i:src.index("\n}\n", i) + 3]
 # The names as the body sees them where plug_ext.h includes it: plugext with the plogic using-declarations of its
-# top, the YAML id as a global pointer (plugext::meter_age() is declared only after state_json_), id() as ESPHome's.
+# top and ESPHome's MAC reader.
 prelude = r'''
 #include <atomic>
 #include <cinttypes>
@@ -25,12 +25,9 @@ struct esp_partition_t { char label[17]; };
 const esp_partition_t *esp_ota_get_running_partition();
 uint32_t esp_get_minimum_free_heap_size();
 namespace esphome {
-template<typename T> T &id(T *value) { return *value; }
 void get_mac_address_raw(uint8_t *mac);
 }
 using namespace esphome;
-struct SensorStub { float state; };
-extern SensorStub *meter_age;
 namespace plugext {
 using plogic::Decision;
 using plogic::Reason;
@@ -45,7 +42,7 @@ struct Plug {
   plogic::RunReceipt receipt;
   plogic::Upd upd_now;
   struct Diag {
-    uint32_t loop_max_ms, stack_min[5], prot_gap_max_ms, save_max_ms;
+    uint32_t loop_max_ms, stack_min[5]{0,6220,1496,0,UINT32_MAX}, prot_gap_max_ms, save_max_ms;
   } diag;
 };
 Plug &P();
@@ -63,7 +60,7 @@ Plug &P() { static Plug p{}; return p; }
 Unit &U() { static Unit u{"plugmg3-123456"}; return u; }
 uint64_t now_ms() { return 65000; }
 bool unit_commissioned() { return true; }
-std::atomic<uint32_t> &alloc_failures_() { static std::atomic<uint32_t> n{0}; return n; }
+std::atomic<uint32_t> &alloc_failures_() { static std::atomic<uint32_t> n{3}; return n; }
 std::string last_request_text() { return "6 ON by user"; }
 std::string block_reason_text() { return "none"; }
 std::string next_on_text() { return "relay is on"; }
@@ -72,20 +69,22 @@ uint32_t snap_rev_() { return 2; }
 plogic::Ctx ctx() { return {}; }
 '''
 helpers = src[src.index("inline void json_str_"):src.index("inline int trip_trace_json_")]
-# The host side of the names declared above, then two answers: a run started at 0 with 1000 pulses of undated energy,
-# read at 65 s, and the same run ended by decision 7 at 65 s.
+# The host side of the names declared above, then three answers: one before the first meter frame, a run started at 0
+# with 1000 pulses of undated energy read at 65 s, and the same run ended by decision 7 at 65 s.
 tail = r"""}  // namespace plugext
-SensorStub age{0.9f}, *meter_age = &age;
 uint32_t esp_get_minimum_free_heap_size() { return 54244; }
 const esp_partition_t *esp_ota_get_running_partition() { static esp_partition_t p{"app_1"}; return &p; }
 void esphome::get_mac_address_raw(uint8_t *mac) { for (int i = 0; i < 6; i++) mac[i] = i; }
 int main() {
   using namespace plugext;
   auto &p = P();
+  puts(state_json_().c_str());
+  p.in.on_frame(230,1,230,63500);
   p.ctrl.cmd = true;
   p.receipt.observe(true, 0, p.acct, Source::USER, 6, false);
   p.acct.add(1000, NAN, false);
   puts(state_json_().c_str());
+  p.in.frame_ms = 59000;
   p.ctrl.cmd = false;
   p.receipt.observe(false, 65000, p.acct, Source::USER, 7);
   puts(state_json_().c_str());
@@ -102,12 +101,17 @@ with tempfile.TemporaryDirectory() as d:
         print("passed 0 failed 1")
         sys.exit(1)
     out = subprocess.run([exe], text=True, capture_output=True, check=True).stdout
-a, b = map(json.loads, out.splitlines())
+z, a, b = map(json.loads, out.splitlines())
 c = a.get("current_run") or {}
-ok = (a["relay"] and c.get("elapsed_s") == 65 and c.get("partial") is False and c.get("cost_partial") is True
+ok = (z["meter_age_s"] is None and z["power_w"] is None and a["relay"] and c.get("elapsed_s") == 65 and c.get("partial") is False and c.get("cost_partial") is True
       and c.get("kwh", 0) > 0 and c["kwh"] == c["unpriced_kwh"] and a["last_run"] is None
+      and a["meter_age_s"] == 1.5 and a["power_w"] == 230
+      and b["meter_age_s"] == 6 and b["power_w"] is None
       and not b["relay"] and b["current_run"] is None and b["last_run"]["decision"] == 7
       and b["last_run"]["kwh"] == c["kwh"])
+ok = (ok and a["diag"]["heap_min"] == 54244 and a["diag"]["alloc_failures"] == 3
+      and a["diag"]["stack_min"] == dict(loop=0,ssh=6220,httpd=1496,alerts=0,ping=None)
+      and a["unit"] == "plugmg3-123456" and a["slot"] == "app_1" and a["elf"] == "b"*64)
 if ok:
     print("PASS state_scope_state_json\npassed 1 failed 0")
     sys.exit(0)

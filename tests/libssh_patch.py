@@ -59,6 +59,21 @@ check('libssh_cmake_swaps_file',
       ('extern "C" const int %s;' % GUARD) in cpp and
       cpp.count(GUARD) >= 2)  # declared and used, or the linker never needs the generated file
 
+prefix = cpp.split('void SSHConsole::setup() {', 1)[1].split('this->prompt_', 1)[0]
+with tempfile.TemporaryDirectory() as tmp:
+    def link_probe(definition):
+        code = ('extern "C" const int ' + GUARD + ';\n' + definition +
+                'struct Stub { bool ok=true, reached=false; void mark_failed(){ok=false;} void setup(){' +
+                prefix + 'reached=true;} }; int main(){ Stub s; s.setup(); return !s.ok + 2*s.reached; }')
+        return subprocess.run(['g++', '-O2', '-x', 'c++', '-', '-o', tmp+'/probe'],
+                              input=code, text=True, capture_output=True)
+    missing = link_probe('')
+    wrong = link_probe('const int ' + GUARD + ' = 2;\n')
+    wrong_marks = not wrong.returncode and subprocess.run([tmp+'/probe']).returncode == 1  # failed, stopped there
+    present = link_probe('const int ' + GUARD + ' = 1;\n')
+    check('guard_without_logging', missing.returncode and GUARD in missing.stderr and wrong_marks
+          and not present.returncode and subprocess.run([tmp+'/probe']).returncode == 2)  # not failed, went on
+
 # Synthetic input: the four "(MAX_LEN + 1) / 2]" and two "[MAX_LEN / 2]" of the shipped file, lines full of
 # semicolons and brackets (CMake list separators), a backslash, other MAX_LEN uses that stay, no newline at the end.
 SYNTH = ('#define MAX_LEN 761\n'
@@ -83,6 +98,42 @@ with tempfile.TemporaryDirectory() as work:
     check('libssh_generate_refuses_other_input',
           rc != 0 and 'the shipped sntrup761.c is not the pinned libssh 0.12.2 file' in err and not out2.exists(),
           'cmake exit %d: %s' % (rc, err.strip()[:200]))
+
+def swap_trial(order, count):
+    from hashlib import sha256
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        src = root / 'lib/libssh-mirror/src/external/sntrup761.c'
+        src.parent.mkdir(parents=True)
+        src.write_text(SYNTH)
+        (root / 'lib/keep.cpp').touch()
+        (root / 'lib/CMakeLists.txt').write_text('add_library(fake STATIC keep.cpp' +
+            (' libssh-mirror/src/external/sntrup761.c' * count) + ')\n')
+        (root / 'console').mkdir()
+        (root / 'console/patch.cmake').write_text(cm.replace(IN_SHA, sha256(src.read_bytes()).hexdigest())
+                                                   .replace(OUT_SHA, sha256(expected).hexdigest()))
+        call = re.search(r'cmake_language\(DEFER [^)]+\)', init)[0]
+        (root / 'console/CMakeLists.txt').write_text('include(${CMAKE_CURRENT_SOURCE_DIR}/patch.cmake)\n' + call + '\n')
+        (root / 'CMakeLists.txt').write_text(
+            'cmake_minimum_required(VERSION 3.20)\nproject(probe LANGUAGES CXX)\n'
+            'function(idf_component_get_property out component prop)\n'
+            '  if(NOT component STREQUAL "david-cermak__libssh")\n    message(FATAL_ERROR "bad component")\n'
+            '  elseif(prop STREQUAL "COMPONENT_LIB")\n    set(${out} fake PARENT_SCOPE)\n'
+            '  elseif(prop STREQUAL "COMPONENT_DIR")\n    set(${out} "${CMAKE_SOURCE_DIR}/lib" PARENT_SCOPE)\n'
+            '  endif()\nendfunction()\n' + ''.join('add_subdirectory(%s)\n' % s for s in order) +
+            'file(GENERATE OUTPUT sources.txt CONTENT "$<TARGET_PROPERTY:fake,SOURCES>")\n')
+        out = root / 'b'
+        r = subprocess.run(['cmake', '-S', root, '-B', out], capture_output=True, text=True)
+        if count != 1:
+            return r.returncode != 0 and f'{count} shipped sntrup761.c sources' in r.stderr
+        gen = out / 'plug_sntrup761/sntrup761.c'
+        return (r.returncode == 0 and (out / 'sources.txt').read_text().split(';') == ['keep.cpp', str(gen)]
+                and gen.read_bytes() == expected)
+
+
+for order in [('lib', 'console'), ('console', 'lib')]:
+    for count in (0, 1, 2):
+        check(f'swap_{order[0]}_first_{count}', swap_trial(order, count))
 
 for name, good, detail in results:
     print(('PASS ' if good else 'FAIL ') + name + ('' if good or not detail else ': ' + detail))

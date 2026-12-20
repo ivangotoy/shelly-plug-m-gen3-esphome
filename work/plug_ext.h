@@ -668,7 +668,7 @@ inline void eval_protection_(uint64_t now) {
   }
   uint8_t rising = b & (uint8_t) ~prev;
   if (!rising) return;
-  if (!tripped) p.ctrl.fault_rise_off();
+  if (!tripped) p.ctrl.fault_rise_off(rising);
   const char *state = tripped ? "Relay off, trip latched" : "Relay was off";
   char buf[160];
   if (rising & plogic::F_OVERLOAD) {
@@ -733,6 +733,7 @@ namespace hist_ns {
 inline void power_frame(float w, uint64_t now, bool trusted);
 }
 
+inline void period_check_(const ESPTime &t);  // glue/energy.h
 inline void on_power(float w) {
   auto &p = P();
   bool complete = p.fv_set && p.fi_set;
@@ -822,7 +823,11 @@ inline void on_power(float w) {
   // the alert threshold in effect (RunMin::usable_).
   if (p.labs.alerted) p.run_min.alerted = true;
   if (trusted) {
-    p.acct.peak(w, epoch_now());
+    // A peak belongs to the day of its clock reading: a new day starts first, or the next rollover clears it.
+    auto at_peak = id(ntp_time).now();
+    if (at_peak.is_valid() && plogic::day_key(at_peak.year, at_peak.month, at_peak.day_of_month) > p.acct.c.day_key)
+      period_check_(at_peak);
+    p.acct.peak(w, at_peak.is_valid() ? at_peak.timestamp : 0);
   }
   hist_ns::power_frame(w, now, trusted);
 }
@@ -887,6 +892,7 @@ inline void save_checkpoint_() {
 }
 
 namespace hist_ns {
+inline void collect_(const ESPTime &now);
 inline void energy_minute(uint64_t ms, int64_t epoch, bool dated, bool back, uint32_t d);  // minute energy (history below)
 }
 
@@ -902,6 +908,9 @@ inline void on_temperature(float t) {
     ESP_LOGW(PX_TAG, "temperature %.1f C (NTC %.3f V) rejected", t, id(ntc_adc).state);
     return;
   }
+  auto at_peak = id(ntp_time).now();
+  if (at_peak.is_valid() && plogic::day_key(at_peak.year, at_peak.month, at_peak.day_of_month) > p.acct.c.day_key)
+    period_check_(at_peak);
   p.acct.peak_temp(t);
 }
 
@@ -1060,18 +1069,15 @@ inline void minutes_clear() {
   h.minutes.clear(plogic::MinuteClear::CALIBRATION);
 }
 
-// 10 s tick: energy and cost since the last tick into the open buckets; closed buckets to their slots.
-inline void tick() {
+// 10 s tick: energy and cost since the last collection into the open buckets; closed buckets to their slots. Also
+// called at each dated pulse acquisition with its own clock reading (glue/energy.h), so pulses read before an hour,
+// day or month boundary stay in the bucket of their acquisition.
+inline void collect_(const ESPTime &now) {
   auto &h = hist();
   auto &p = P();
-  {
-    LockGuard g(h.mu);
-    h.ring.tick(now_ms());
-  }
   if (!h.ready || !p.acct_ready) return;
   uint64_t pulses = p.acct.c.pulses;
   double eur = p.acct.c.cost;
-  auto now = id(ntp_time).now();
   // Undated pulses since the last tick (no valid clock at their acquisition): in no bucket, also when the clock is
   // synced again at this tick.
   uint64_t missed = h.have_base ? p.acct.x.unpriced - h.last_unpriced : 0;
@@ -1132,6 +1138,15 @@ inline void tick() {
   if (bh) write_slot_('h', 48, ch);
   if (bd) write_slot_('d', 62, cd);
   if (bm) write_slot_('m', 24, cm);
+}
+
+inline void tick() {
+  auto &h = hist();
+  {
+    LockGuard g(h.mu);
+    h.ring.tick(now_ms());
+  }
+  collect_(id(ntp_time).now());
 }
 
 inline int missing() {
@@ -1832,8 +1847,8 @@ inline float learned_load() { return P().learn.n >= plogic::LEARN_RUNS ? plogic:
 inline void net_reset_lockout() {
   auto &p = P();
   p.net.reset_lockout(p.net_budget);
-  net_budget_save_(true);
-  ESP_LOGI(PX_TAG, "network guard: lockout and attempt history cleared");
+  if (net_budget_save_(true))
+    ESP_LOGI(PX_TAG, "network guard: lockout cleared, attempt history retained");
 }
 
 // Post-update self-check: after the first boot of a new build, within 5 min: meter readings, temperature,
@@ -1980,15 +1995,15 @@ inline float diag_stack_min() {
 }
 
 // Revision of what the landing page shows and acts on (relay, latches, cut-offs, manual stop, pending
-// starts, timer and deadlines, storage fault, decisions, limits and the run settings). Any change gives a new
-// revision; a confirmation issued for an older one is refused.
+// starts, timer and deadlines, storage fault, decisions, limits, the configured minimum OFF time and the run
+// settings). Any change gives a new revision; a confirmation issued for an older one is refused.
 inline uint32_t snap_rev_() {
   auto &p = P();
   struct K {
     uint8_t b[12];
     uint32_t seq;
     plogic::Limits lim;
-    float ao, tm, pos;
+    float ao, tm, pos, mo;
   } k;
   memset(&k, 0, sizeof(k));
   k.b[0] = p.ctrl.cmd;
@@ -2005,6 +2020,7 @@ inline uint32_t snap_rev_() {
   k.seq = p.ctrl.seq;
   k.lim = plogic::effective(limits());
   k.ao = id(auto_off_after).state;
+  k.mo = id(min_off_time).state;
   k.tm = id(timer_minutes).state;
   k.pos = (float) id(power_on_state).active_index().value_or(0);
   uint32_t h = 2166136261u;
@@ -2248,6 +2264,7 @@ inline void boot() {
   }
   hist_ns::setup(ho);
   p.acct_ready = true;
+  hist_ns::collect_(id(ntp_time).now());  // the base of the history collection, before any pulse
   // Sag and surge counters with their in-progress flags; migrated once from the old globals.
   p.vq_pref = global_preferences->make_preference<plogic::VqRecord>(fnv1_hash("plug_vq_v1"), true);
   plogic::VqRecord vr{};

@@ -7,6 +7,35 @@ rule_files:
   - ../deploy/prometheus/shelly-plug-inventory.yml
 evaluation_interval: 1m
 tests:
+  - name: load_margin
+    interval: 1m
+    input_series:
+      - series: 'up{job="shelly-plug-m-gen3",instance="a",unit_id="a"}'
+        values: '1+0x12'
+      - series: 'esphome_scrape_complete{job="shelly-plug-m-gen3",instance="a",unit_id="a"}'
+        values: '1+0x11 0'
+      - series: 'esphome_switch_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Relay"}'
+        values: '1+0x12'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Power",unit="W"}'
+        values: '2699 -2700+0x8 0 0 2999'
+      - series: 'esphome_number_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Power limit"}'
+        values: '3000+0x12'
+      - series: 'esphome_number_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Current limit"}'
+        values: '10+0x12'
+      - series: 'esphome_sensor_value{job="shelly-plug-m-gen3",instance="a",unit_id="a",name="Current"}'
+        values: '8+0x9 9+0x2'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="ShellyPlugNearLimit",alertstate="firing"}'
+        eval_time: 10m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="ShellyPlugNearLimit",alertstate="firing"}'
+        eval_time: 11m
+        exp_samples:
+          - labels: 'ALERTS{alertname="ShellyPlugNearLimit",alertstate="firing",job="shelly-plug-m-gen3",instance="a",unit_id="a",severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="ShellyPlugNearLimit"}'
+        eval_time: 12m
+        exp_samples: []
   - name: memory_boundaries
     interval: 1m
     input_series:

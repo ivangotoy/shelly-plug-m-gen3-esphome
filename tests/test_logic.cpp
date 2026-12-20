@@ -1493,7 +1493,7 @@ struct BootSim {
     uint8_t rising = b & (uint8_t) ~this->prev;
     this->prev = b;
     if (!rising) return;
-    if (!tripped) this->k.fault_rise_off();
+    if (!tripped) this->k.fault_rise_off(rising);
     this->cutoff_alerts++;
   }
   // bad: the frame published at this time (V, I, W); the others are a normal 230 V, 2 A, 460 W load.

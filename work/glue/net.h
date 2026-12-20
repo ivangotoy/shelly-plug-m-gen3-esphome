@@ -208,7 +208,7 @@ inline void net_tick_(uint64_t now) {
       np.addr[k] = a;
     }
     np.begin(now);
-    return;
+    if (np.running) return;  // a first session that could not start goes to the failure path below
   }
   if (!np.step(now)) {
     if (np.lost) {

@@ -63,6 +63,11 @@ setImmediate(() => {
     draw(out, { items, step_s: 10 });
     return out.innerHTML.split("per bin) ")[1] || "no line";
   };
+  const tiny = {}, half = {};
+  draw(tiny, { items: [[-0.1, 5, 0], [0, 5, 0]], step_s: 10 });
+  draw(half, { items: [[-12.5, 5, 0], [0, 5, 0]], step_s: 10 });
+  check("history_small_min", (tiny.innerHTML.match(/-0\.1 W/g) || []).length === 2 &&
+    !tiny.innerHTML.includes("-0 W") && (half.innerHTML.match(/-12\.5 W/g) || []).length === 2, tiny.innerHTML);
   const bins = Array(90).fill([10, 5, 0]);
   const rolls = [demand([[-80, 5, 0], ...bins, [100, 4, 0], [0, 5, 0]]), demand(Array(90).fill([-2, 5, 0])),
     demand([...Array(89).fill([0, 5, 0]), [-0.1, 5, 0]]), demand(Array(100).fill([10, 5, 0]))];
@@ -74,7 +79,7 @@ setImmediate(() => {
   const zero = Number((pw.match(/y1="([\d.]+)"/) || [])[1]);
   check("history_power_negative_below_zero_line", ys.length === 4 && ys[1] > zero && ys[0] < zero,
     "points " + ys + " zero " + zero);
-  check("history_power_min_shown", pw.includes("min -40 W"), "no min label");
+  check("history_power_min_shown", pw.includes("min -40 W") && pw.includes(">-40 W</text>"), "no min label");
   check("history_power_clipped_marked", (pw.match(/<circle/g) || []).length === 1 && pw.includes("1 clipped"), "marks");
   check("history_power_gap_breaks_line", (pw.match(/M/g) || []).length === 2, "expected two segments");
   check("history_hour_labels_utc_distinct_in_fold", hr.includes("00:00 UTC") && hr.includes("01:00 UTC"), "labels");

@@ -39,6 +39,21 @@ function currentText(s) {
   if (!r || typeof r.elapsed_s !== "number") return "unknown";
   return energyText(r) + (r.partial ? ", started before the restart" : "");
 }
+// "Since mark": seconds and Wh of the current run from a reading the user picked. Kept on this page only (no request
+// to the plug); dropped when the relay is off, the boot or revision changes, the run goes back or a read fails.
+let mark = null;
+function splitReading(s, start = false) {
+  const button = $("mark"), out = $("delta");
+  if (!button || !out) return;
+  const r = s && s.unit === unit && s.relay && s.current_run;
+  button.hidden = !r || !Number.isFinite(r.kwh) || !Number.isFinite(r.elapsed_s) ||
+    !s.boot || !Number.isInteger(s.rev);
+  if (button.hidden || (mark && (mark.boot !== s.boot || mark.rev !== s.rev ||
+      r.kwh < mark.kwh || r.elapsed_s < mark.t))) mark = null;
+  if (start && !button.hidden) mark = { boot: s.boot, rev: s.rev, t: r.elapsed_s, kwh: r.kwh };
+  out.textContent = mark ? (r.elapsed_s - mark.t) + " s, about " +
+    Math.round(1000 * (r.kwh - mark.kwh)) + " Wh" : "none";
+}
 let shown = null;      // the snapshot on screen
 let readSeq = 0;       // newest read started
 let busy = false;      // a confirmation is in progress: no refresh
@@ -70,6 +85,7 @@ function diagText(d) {
 function render(s) {
   if ($("diag")) $("diag").textContent = diagText(s && s.unit === unit ? s.diag : null);  // an older index.html has no row
   const on = $("on");
+  splitReading(s);
   if (!s || s.unit !== unit) {
     shown = null;
     on.hidden = true;
@@ -193,6 +209,7 @@ if (!unit) {
   msg("No unit in the address: open the link of a plug alert.");
 } else {
   $("title").textContent = "Shelly Plug M Gen3 " + unit;
+  if ($("mark")) $("mark").addEventListener("click", () => splitReading(shown, true));
   $("on").addEventListener("click", switchOn);
   refresh();
   setInterval(refresh, 5000);

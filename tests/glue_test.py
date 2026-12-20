@@ -38,6 +38,7 @@ relay_src = relay_src.replace(point, point + " if (preempt) preempt();")
 src = r'''
 #include "test_logic.cpp"
 #include <atomic>
+#include <cinttypes>
 #include <chrono>
 #include <cstdarg>
 #include <functional>
@@ -139,7 +140,7 @@ struct Fixture {
   uint64_t on_since=0, net_grace_until=0; LoadAbsent labs{}; RunMin run_min{}; LoadLearn learn=learn_blank();
   Standby standby{}; DoneDetector done{}; Pref learn_pref,upd_pref,net_pref,cnt_pref;
   NetGuard net{}; Counters cnt{}; Scheduler sched{};
-  NetBudget net_budget=net_blank(); bool ota_active=false;
+  NetBudget net_budget=net_blank(); bool ota_active=false; uint32_t snap_hash=0,snap_rev=0; NonceBook nonce; uint16_t boot_id=1;
   Upd upd_now=Upd::RUNNING; UpdRecord upd{}; const char *upd_why="";
   Accounting acct{}; bool acct_ready=true; EnergyCounter ec{}; PulseScale pscale{};
   struct {float gp=1;} cal; float price=0;
@@ -360,6 +361,7 @@ bool cred_value_(Cred c,char* out,size_t n){
 #include "glue/maint.h"
 // The minute energy of the history (plug_ext.h): the last call from on_energy and the number of calls.
 struct MinuteCall {uint64_t ms; int64_t epoch; bool dated, back; uint32_t d;} minute_call{}; int minute_calls=0;
+namespace hist_ns {inline void collect_(const ESPTime &) {}}
 namespace hist_ns {inline void energy_minute(uint64_t ms,int64_t epoch,bool dated,bool back,uint32_t d){
   minute_call={ms,epoch,dated,back,d}; minute_calls++;}}
 #include "glue/energy.h"
@@ -386,7 +388,15 @@ bool marked=false;
 int blob_calls=0, stats_calls=0;
 bool blob_ok=false;  // slot writes succeed and use their entries in the stats double below
 int blob_fail_at=0;  // > 0: that slot write fails after using its entries
-int nvs_get_u8(int,const char*,uint8_t*){return -1;}
+constexpr int ESP_ERR_NVS_NOT_FOUND=0x1102;
+int marker_read=ESP_ERR_NVS_NOT_FOUND, slot_read=ESP_ERR_NVS_NOT_FOUND;
+uint32_t slot_key=1048;  // key of the sealed bucket the slot read returns
+int nvs_get_u8(int,const char*,uint8_t*){return marker_read;}
+int nvs_get_blob(int,const char*,void *p,size_t *len){
+  SlotRec r=seal(Bucket{slot_key,3,1,0});
+  if(slot_read==ESP_OK){memcpy(p,&r,sizeof r); *len=sizeof r;}
+  return slot_read;
+}
 int nvs_set_u8(int,const char*,uint8_t){marked=true;return ESP_OK;}
 int nvs_set_blob(int,const char*,void*,size_t);
 int nvs_commit(int){return ESP_OK;}
@@ -418,12 +428,43 @@ void pair_at(uint64_t ms,float v=230,float w=0,float temp=40){
   f.prot.evaluate(f.in,limits(),t);
 }
 bool close_now(){return f.ctrl.request(true,Source::USER,t,ctx(),f.io).accepted;}
+namespace revision_test {
+Number timer_minutes{30};
+struct SelectStub {
+  SelectStub active_index() const {return {};}
+  int value_or(int v) const {return v;}
+} power_on_state;
+uint32_t esp_random(){return 1;}
+''' + extract('inline uint32_t snap_rev_()',pext) + extract('inline int nonce_issue_(',pext) + r'''
+TEST(min_off_revision){
+  pair_at(20000);
+  std::string s; min_off_time.state=0;
+  auto rev=snap_rev_();
+  CHECK(nonce_issue_(rev,s)==200);
+  min_off_time.state=5;
+  int rc=nonce_issue_(rev,s);
+  min_off_time.state=0;
+  CHECK(rc==409 && s.find("changed")!=std::string::npos);
+}
+}
 namespace timeout_edges {
 Number voltage_auto_recovery{0}, ntc_adc{1};
 int alerts=0; std::string alert_title;  // the alerts eval_protection_ sends and the title of the last one
 void alert(const char *title,const char*,bool,bool){alerts++; alert_title=title;}
 ''' + extract('inline void eval_protection_(',pext) + extract('inline void on_temperature(',pext) + \
     extract('inline void on_power(',pext).split('  plogic::Ctx c = ctx();')[0] + r'''
+}
+void power_peak(float w){
+  auto &p=P(); bool trusted=true;
+''' + pext[pext.rindex("  if (trusted) {",0,pext.index("  hist_ns::power_frame(w,")):pext.index("  hist_ns::power_frame(w,")] + r'''
+}
+TEST(first_day_peaks){
+  pair_at(20000); ntp_time=Time{}; f.acct.roll(2026,12,31);
+  power_peak(1700); on_energy(0);
+  CHECK(f.acct.c.peak_w==1700 && f.acct.x.peak_epoch==ntp_time.timestamp);
+  pair_at(20000); f.acct.roll(2026,12,31);
+  on_temperature(62); period_check_();
+  CHECK(f.acct.x.peak_t==62);
 }
 // A meter frame (or, temp, a temperature) that comes exactly at its time limit after the last one, or 1 ms after it,
 // before a 1 s tick saw the gap. The relay is on (a trip: latched, one pin write, one trip counted, one alert), or off
@@ -456,6 +497,28 @@ void run_gap(bool temp, Gap g=Gap::RELAY_ON){
       CHECK(g==Gap::CYCLE_RETURN ? f.ctrl.ret_active==!late && bool(f.ctrl.rec.reserved & RF_RETURN_PENDING)==!late
                                  : f.ctrl.tmr_active==!late);
     }
+  }
+}
+TEST(voltage_recovery_meter_gap){
+  for(bool temp : {false,true}) for(int late : {0,1}){
+    pair_at(20000); CHECK(close_now());
+    CHECK(f.ctrl.trip(F_OVERVOLT,260,0,0,40,0,true,t,ctx(),f.io));
+    CHECK(f.ctrl.vperm);
+    if(temp){
+      for(t=22000;t<=34000;t+=2000){
+        f.in.on_frame(231,0,0,t); eval_protection_(t);
+      }
+      t=35000+late; on_temperature(40);
+    } else t+=5000+late;
+    for(int k=0;k<=15;k++,t+=2000){
+      if(k%5==1) on_temperature(40);
+      f.fv_set=f.fi_set=true; f.fv=230+(k%2); f.fi=0;
+      on_power(0);
+      Decision d{};
+      f.ctrl.recovery_frame(f.in.v,207,253,true,t,ctx(),f.io,d);
+      f.ctrl.tick(t,ctx(),f.io);
+    }
+    CHECK(f.ctrl.cmd==!late && f.ctrl.latched()==bool(late) && f.io.pin_on==2-late);
   }
 }
 TEST(frame_gap_before_tick){run_gap(false);}
@@ -594,6 +657,21 @@ TEST(schedule_second_preview){
 TEST(schedule_end){
   Event e[]={{600,0,true},{900,1,false},{1200,0,false}}; int64_t end=0;
   CHECK(run_end(e,3,e[0],end) && end==900);
+}
+namespace reset_log {
+std::string info;
+#undef ESP_LOGI
+#define ESP_LOGI(tag,fmt,...) info+=fmt
+''' + extract('inline void net_reset_lockout()',pext) + r'''
+#undef ESP_LOGI
+#define ESP_LOGI(...) log_sink_(__VA_ARGS__)
+TEST(reset_log_matches_budget){
+  f=Fixture{}; f.net_budget.lockout=1; f.net_budget.attempts[0]=42;
+  net_reset_lockout();
+  CHECK(!f.net_budget.lockout && f.net_budget.attempts[0]==42 && info.find("retained")!=std::string::npos);
+  info.clear(); f.net_budget.lockout=1; f.net_pref.good=false;
+  net_reset_lockout(); CHECK(info.empty());
+}
 }
 TEST(netprobe_local_failure){
   NetPinger np; calls=0; np.begin(10000); NetPinger::on_reply(np.ping,&np);
@@ -800,6 +878,22 @@ TEST(trip_candidate_leak){
   auto result=k.request(true,Source::USER,20000,{},io);
   io.pref.global_flush();
   CHECK(!result.accepted && relay_out.closes==0 && !io.pref.disk.wanted);
+}
+TEST(net_first_session_fails){
+  f=Fixture{}; net_mode_idx=2; wd_pause.state=0; f.net.armed=true;
+  f.net.healthy=f.net.p1_seen=f.net.p2_seen=true; f.net.fail_since=300000; f.net.fail_rounds=3;
+  wd_target.state="192.0.2.1"; net_modem.state="192.0.2.2";
+  net_probe1.state="192.0.2.3"; net_probe2.state="192.0.2.4";
+  auto &np=npinger(); np.stop(); np.last_round=0; calls=1;
+  net_tick_(330000);
+  CHECK(calls==2 && !np.running && !np.lost && !f.net.armed && !f.net.rounds);
+  CHECK(!f.net.healthy && !f.net.p1_seen && !f.net.p2_seen && !f.net.fail_since && !f.net.fail_rounds);
+  CHECK(net_text()=="ping could not start: round not counted" && !f.io.pin_off);
+  net_tick_(330001); CHECK(calls==2);
+  net_tick_(360000); CHECK(calls==3 && np.running);
+  np.stop();
+  wd_target.state=net_modem.state=net_probe1.state=net_probe2.state="";
+  np.last_round=0; calls=0;
 }
 TEST(net_observe_only_counts_first_failure){
   f=Fixture{}; net_mode_idx=2; net_permit.state=0; alert_titles.clear();
@@ -2132,6 +2226,22 @@ TEST(pump_logs_cause){
   CHECK(logged=="alert not delivered: DNS: host name not resolved (raw)\n" && pf.alerts.code==-1
     && pf.sender.state.load()==0);
 }
+}
+TEST(conversion_retry_keeps_newer){
+  f=Fixture{}; blob_ok=true; load_hours=1; stats_rc=ESP_OK;
+  for(int mode=0;mode<3;mode++){
+    marker_read=mode==0 ? -1 : ESP_ERR_NVS_NOT_FOUND;
+    slot_read=mode==1 ? -1 : ESP_OK;
+    marked=false; blob_calls=0; stats_avail=300;
+    nvs_tick_(); convert_v1_();
+    CHECK(blob_calls==0 && marked==(mode==2));
+  }
+  for(uint32_t key : {1000u, 952u}){  // the converted hour is 1000: an equal slot is kept, an older one replaced
+    slot_key=key; marked=false; blob_calls=0; stats_avail=300;
+    nvs_tick_(); convert_v1_();
+    CHECK(blob_calls==(key<1000 ? 1 : 0) && marked);
+  }
+  slot_key=1048; marker_read=slot_read=ESP_ERR_NVS_NOT_FOUND; marked=false; blob_ok=false;
 }
 TEST(nvs_conversion){
   f=Fixture{}; f.nvs_known=true; f.nvs_free=300; marked=false;

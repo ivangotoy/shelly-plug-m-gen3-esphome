@@ -155,12 +155,12 @@
     const energy = (em.length || cleared) && d.open_utc_s != null ? '<div style="font-size:.85em">Energy per minute (UTC, newest first): ' +
       line + "</div>" : "";
     el.innerHTML = head("Power, last " + mins + " min (10 s means, since reboot)", "max " + peak.toFixed(1) + " W" +
-      (lo < 0 ? ", min " + lo.toFixed(0) + " W" : "") + (clipped ? ", " + clipped + " clipped" : "")) +
+      (lo < 0 ? ", min " + lo.toFixed(Number.isInteger(lo) ? 0 : 1) + " W" : "") + (clipped ? ", " + clipped + " clipped" : "")) +
       '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img"><line x1="0" x2="' + W + '" y1="' + zero + '" y2="' + zero +
       '" stroke="currentColor" stroke-opacity="0.3"/><path d="' + path +
       '" fill="none" stroke="#3b82f6" stroke-width="1.5"/>' + marks + '<text x="2" y="10" font-size="10" fill="currentColor">' +
       hi.toFixed(0) + ' W</text><text x="2" y="' + (Number(zero) - 2).toFixed(1) + '" font-size="10" fill="currentColor">0 W</text>' +
-      (lo < 0 ? '<text x="2" y="' + (H - BOTTOM - 2) + '" font-size="10" fill="currentColor">' + lo.toFixed(0) + " W</text>" : "") +
+      (lo < 0 ? '<text x="2" y="' + (H - BOTTOM - 2) + '" font-size="10" fill="currentColor">' + lo.toFixed(Number.isInteger(lo) ? 0 : 1) + " W</text>" : "") +
       "</svg>" + (steps ? '<div style="font-size:.85em">Load steps (at least 25 W, since boot):<ul style="margin:2px 0">' +
       steps + "</ul></div>" : "") + energy +
       "<div>Highest 15 min mean (at least 4 samples per bin) " + demand + "</div>";

@@ -27,6 +27,8 @@ A commissioned unit with the expected name is left alone unless --force is given
 
 import argparse
 import asyncio
+import contextlib
+import math
 import os
 import sys
 import time
@@ -224,7 +226,7 @@ async def main():
         print("values saved on the plug; they act after apply_unit")
         return
     uptime = got.get("Uptime")
-    if not isinstance(uptime, float):
+    if not isinstance(uptime, float) or not math.isfinite(uptime) or uptime < 0:
         await cli.disconnect()
         fail("Uptime unknown: a restart could not be proven, apply_unit not sent")
     t0 = time.monotonic()
@@ -232,25 +234,38 @@ async def main():
     await cli.disconnect()
     print("apply_unit accepted: restart requested (the plug restarts in 1 s if maintenance still holds)")
     deadline = t0 + RESTART_WAIT
-    await asyncio.sleep(5)
-    while time.monotonic() < deadline:
+
+    # The whole read after apply_unit (connect, device info, states) is bounded by the time left and retried on any
+    # error; apply_unit is never sent again, and an identity mismatch (check_mac) ends the run outside the retry.
+    async def read_boot():
+        session = await connect(a.host, a.port, unit["api_key"], unit["name"])
         try:
-            cli = await connect(a.host, a.port, unit["api_key"], unit["name"],
-                                timeout=max(1.0, min(20, deadline - time.monotonic())))
-        except Exception:  # noqa: BLE001 - still restarting
-            await asyncio.sleep(5)
+            info = await session.device_info()
+            return info, await states(session, {"Commissioned", "Unit ID", "Uptime"})
+        finally:
+            # Also bounded: after the read is cancelled at the deadline, its close gets at least 1 s more, then the
+            # run ends; a close that times out is not an error of the read.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(session.disconnect(), max(1.0, deadline - time.monotonic()))
+
+    while (left := deadline - time.monotonic()) > 0:
+        await asyncio.sleep(min(5, left))
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            info, got = await asyncio.wait_for(read_boot(), left)
+        except Exception:  # noqa: BLE001 - retry only the read
             continue
-        info = await cli.device_info()
-        got = await states(cli, {"Commissioned", "Unit ID", "Uptime"})
-        await cli.disconnect()
+        if time.monotonic() >= deadline:
+            break
         check_mac(info, unit)
         up = got.get("Uptime")
         # A new boot only when its uptime is below both the uptime read before apply (an old boot's value never
         # falls) and the time since apply (the boot began after it). Unknown values never count as a restart.
-        restarted = (isinstance(up, float) and isinstance(uptime, float)
+        restarted = (isinstance(up, float) and math.isfinite(up) and up >= 0
                      and up < uptime and up < time.monotonic() - t0)
         if not restarted:
-            await asyncio.sleep(5)
             continue
         if got.get("Commissioned") is True and got.get("Unit ID") == unit["name"]:
             print(f"unit {unit['name']} commissioned (new boot, uptime {up:.0f} s)")

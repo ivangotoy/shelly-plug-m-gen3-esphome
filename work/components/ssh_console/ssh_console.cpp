@@ -58,6 +58,12 @@ const SSHConsole::ConsoleCommand SSHConsole::COMMANDS_[] = {
 };
 
 void SSHConsole::setup() {
+  // Read here, not only in dump_config: a log level that drops that line must not drop the link to the generated
+  // sntrup761.c, and a wrong value means the patched source is not the one the build checked.
+  if (plug_sntrup761_len_arrays != 1) {
+    this->mark_failed();
+    return;
+  }
   this->prompt_ = std::string(App.get_name()) + "> ";
 
   esp_console_config_t console_config = ESP_CONSOLE_CONFIG_DEFAULT();

@@ -596,6 +596,7 @@ Clock &id(Clock &c){return c;}
 struct Inputs {int meter=0, temp=0; void invalidate_meter(){meter++;} void invalidate_temp(){temp++;}};
 struct RunMinFake {int drops=0; void drop(){drops++;}};
 struct HFixture {
+  float price=0.20f;
   Accounting acct{}; bool acct_ready=true; struct {ClockState clock=ClockState::SYNCED;} sched;
   Cal cal=cal_default(); Pref<Cal> cal_pref; Inputs in; RunMinFake run_min;
 } hp;
@@ -617,7 +618,7 @@ inline bool write_slot_(char, uint32_t, const Bucket &){slots++; return true;}
 inline bool save_open(){open_saves++; return true;}
 ''' + fn("inline void step_reseed(bool relay_edge) {") + fn("inline void minutes_clear() {") + r'''
 ''' + ext[ext.index("inline uint32_t day_key_("):ext.index("\n\n", ext.index("inline uint32_t day_key_("))] + "\n" + \
-    fn("inline void tick() {") + slot_line + fn("template<int N> inline void load_series_(") + \
+    between("// 10 s tick:", "inline int missing()") + slot_line + fn("template<int N> inline void load_series_(") + \
     fn("template<int N> inline void copy_series_(") + fn("inline void write_buckets_(") + fn("inline void write_json(") + r'''}
 ''' + fn("inline void cal_store_(") + r'''
 void calibration_boot(){
@@ -840,6 +841,23 @@ void clock_loss_partial_only_with_lost_energy(){
   check("history_clock_loss_without_energy_not_partial", same && across);
   check("history_clock_loss_energy_in_unsynced_ticks_partial", lost);
   check("history_first_counted_after_boot_partial_when_idle", boot);
+}
+void midnight_split(){
+  hist()=Hist{}; hist().ready=true; hp=HFixture{}; ntp_time.valid=true;
+  const time_t D=1800396000;
+  step(D-15); step(D-5);
+  double old=hist().days.b[61].kwh;
+  auto take=[](time_t ts,uint32_t d){
+    ntp_time.t=ts;
+    auto &p=hp; bool dated=true;
+    [[maybe_unused]] auto t=ntp_time.now();
+''' + (lambda s:s[s.index("  p.acct.add("):s.index("  hist_ns::energy_minute(")])(Path("work/glue/energy.h").read_text()) + r'''
+  };
+  take(D-2,3); take(D+2,1); ntp_time.t=D+5; hist_ns::tick();
+  auto &h=hist();
+  check("midnight_split", std::fabs((h.days.b[60].kwh-old)*PULSES_PER_KWH-3)<0.001 &&
+    std::fabs(h.days.b[61].kwh*PULSES_PER_KWH-1)<0.001 &&
+    std::fabs(h.hours.b[47].eur*PULSES_PER_KWH-0.20)<0.001);
 }
 // Undated energy (no valid clock at the acquisition) between two counted ticks, with the clock synced again at the
 // second: it is in no bucket, only the dated energy of the interval is counted, and the buckets open before and after
@@ -1100,6 +1118,7 @@ int main(){
   histt::period_open_at_clock_loss_partial();
   histt::every_period_open_at_clock_loss_partial();
   histt::clock_loss_partial_only_with_lost_energy();
+  histt::midnight_split();
   histt::undated_between_ticks();
   histt::undated_before_midnight();
   histt::clock_loss_recovery_checkpoint(false);
@@ -1128,7 +1147,7 @@ int main(){
 src = src.replace("ALERT_CALL", re.search(r'alert\("load detected while off",[^;]+;', ext)[0])
 src = src.replace("CP_FAILED_LAMBDA", lam("Checkpoint failed"))
 la = ext.index("  if (!id(expected_load).state && p.run_min.active)")
-src = src.replace("LOAD_ABSENT", ext[la:ext.index("  if (trusted) {\n    p.acct.peak(w, epoch_now());", la)])
+src = src.replace("LOAD_ABSENT", ext[la:ext.index("  if (trusted) {\n", la)])
 ctl = Path("work/glue/ctl.h").read_text()
 src = src.replace("MINUTES_MS", ctl[ctl.index("inline float minutes_ms("):ctl.index("\n", ctl.index("inline float minutes_ms("))])
 i = ext.index('p.next_event = "clock not synced"')

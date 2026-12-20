@@ -127,11 +127,11 @@ if [ "$upd" = 3 ]; then
   rm -f "$OUT/recovery-receipt.json"
   PLUG_LOCK_HELD=1 RECEIPT_FILE="$OUT/recovery-receipt.json" bash scripts/upload.sh --file out/last-good.bin ||
     fail "self-check failed; the recovery upload did not commit"
+  receipt recovery=unverified  # the transfer committed: recorded before the tunnel, which can still fail
   tunnel_open -L "127.0.0.1:18081:$PLUG:80"
   end=$((SECONDS + 420))
   # The full ELF of the kept image, in a slot other than the one the recovery upload's own preflight saw.
   rslot="$(CHK field "$OUT/recovery-receipt.json" pre_slot)" || rslot=""
-  receipt recovery=unverified
   case "$rslot" in
     app_0|app_1) ;;
     *) fail "self-check of the new image failed; the recovery preflight did not identify the running app slot" ;;

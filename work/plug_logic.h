@@ -774,8 +774,14 @@ class Controller {
   }
 
   // A cut-off that rises while the relay is open cancels the pending ONs (timed ON, power cycle return, voltage
-  // recovery of another cause). The cleared return flag is saved by the next tick.
-  void fault_rise_off() {
+  // recovery of another cause). The cleared return flag is saved by the next tick. A rising cause other than
+  // voltage ends the voltage recovery permission here, because it may clear again before the next tick sees it.
+  // rising = 0: the cause bits are not known (host tests of the cancellation only).
+  void fault_rise_off(uint8_t rising = 0) {
+    if (rising & (uint8_t) ~F_VOLTAGE) {
+      this->vperm = false;
+      this->vrec_counting = false;
+    }
     this->ret_active = false;
     if (this->tmr_active && this->tmr_on) this->tmr_active = false;
     if (this->rec.reserved & RF_RETURN_PENDING) {

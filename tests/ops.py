@@ -1,5 +1,5 @@
 from pathlib import Path
-import asyncio, base64, json, os, runpy, shutil, subprocess, sys, tempfile, types
+import asyncio, base64, json, os, runpy, shutil, subprocess, sys, tempfile, time, types
 from unittest.mock import patch
 import yaml
 bad=[]
@@ -25,9 +25,9 @@ chmod 700 "$2"
     def run(file,*args,**kw):
         return subprocess.run(["bash",file,*args],cwd=root,env={**env,**kw},
                               capture_output=True,text=True,timeout=12)
-    # Stand-ins for node and promtool (this nested run only): the tool checks pass on any host, so the run reaches
+    # Stand-ins for node, cmake and promtool (this nested run only): the tool checks pass on any host, so the run reaches
     # the broken test binary and must fail there.
-    for stub in ("node", "promtool"):
+    for stub in ("node", "cmake", "promtool"):
         put(shim/stub, "#!/bin/sh\nfalse\n")
     out = run("tests/run.sh")
     expect("subprocess failure propagates", out.returncode != 0 and
@@ -150,6 +150,49 @@ chmod 700 "$2"
     expect("provision reports the apply as a requested restart",
            "apply_unit accepted: restart requested (the plug restarts in 1 s if maintenance still holds)"
            in log.getvalue() and "the plug restarts\n" not in log.getvalue())
+    for case in ("late", "retry", "negative", "nan_before"):
+        applied.clear(); sessions.clear(); clock[0]=0
+        async def sample(cli,names,wait=15):
+            got=await fstates(cli,names,wait)
+            if applied:
+                if case=="retry" and len(sessions)==2: raise ConnectionError
+                if case=="late": clock[0]=p["RESTART_WAIT"]+1
+                if case=="negative": got["Uptime"]=-1.0
+            elif case=="nan_before": got["Uptime"]=float("nan")
+            return got
+        with patch.dict(p["main"].__globals__,load_unit=lambda _:dict(unit),connect=fconnect,states=sample,
+                        time=types.SimpleNamespace(monotonic=lambda:clock[0])), \
+             patch.object(asyncio,"sleep",fsleep),patch.object(sys,"argv",["p","--unit","f","--host","h"]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            try: asyncio.run(p["main"]()); code=0
+            except SystemExit as e: code=e.code
+            except ConnectionError: code=2
+        expect("proof_"+case, code==(0 if case=="retry" else 1) and not any(c.open for c in sessions)
+               and len(applied)==(0 if case=="nan_before" else 1))
+    # A read after apply_unit whose state read and then its disconnect never return: the run still ends near the
+    # deadline (real time here; the guard of 5 s stands for a run that never ends).
+    applied.clear(); sessions.clear()
+    class Stuck(Client):
+        async def disconnect(self):
+            if getattr(self,"stuck",False): await asyncio.Event().wait()
+            self.open=False
+    async def sconnect(h,port,key,name,timeout=20):
+        sessions.append(Stuck(key)); return sessions[-1]
+    async def sstates(cli,names,wait=15):
+        if applied: cli.stuck=True; await asyncio.Event().wait()
+        return await fstates(cli,names,wait)
+    real_sleep=asyncio.sleep
+    async def nosleep(t): await real_sleep(0)
+    with patch.dict(p["main"].__globals__,load_unit=lambda _:dict(unit),connect=sconnect,states=sstates,
+                    RESTART_WAIT=0.5), \
+         patch.object(asyncio,"sleep",nosleep),patch.object(sys,"argv",["p","--unit","f","--host","h"]), \
+         contextlib.redirect_stdout(io.StringIO()):
+        t=time.monotonic()
+        try: asyncio.run(asyncio.wait_for(p["main"](),5)); code=0
+        except SystemExit as e: code=e.code
+        except asyncio.TimeoutError: code=None
+        took=time.monotonic()-t
+    expect("proof_stuck_read_ends_at_the_deadline", code==1 and len(applied)==1 and took<3)
     # No value is sent unless "Commissioned" is known and "Unit ID" is the unit's name (a state read that timed out
     # gives only part of them); --force does not lift that. A known commissioned unit is left alone unless --force.
     for label,snapshot,extra in (("missing_commissioned",{"Unit ID":"u"},[]),
